@@ -82,7 +82,7 @@ class SendToClaudeCodeAction : AnAction() {
 
         // Add visual indicator (must run on EDT since it modifies editor markup)
         val indicatorId = withContext(Dispatchers.EDT) {
-            indicatorManager.addIndicator(editor, startOffset, endOffset)
+            indicatorManager.addIndicator(editor, startOffset, endOffset, userPrompt)
         }
         request.indicatorId = indicatorId
 
