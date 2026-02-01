@@ -9,7 +9,33 @@
     <resource-bundle>messages.MyBundle</resource-bundle>
 
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow factoryClass="com.github.recognized.intellijaiinlinemodify.toolWindow.MyToolWindowFactory" id="MyToolWindow"/>
-        <postStartupActivity implementation="com.github.recognized.intellijaiinlinemodify.startup.MyProjectActivity" />
+        <!-- Application-level service for settings -->
+        <applicationService 
+            serviceImplementation="com.github.recognized.intellijaiinlinemodify.settings.PluginSettings"/>
+        
+        <!-- Project-level services -->
+        <projectService 
+            serviceImplementation="com.github.recognized.intellijaiinlinemodify.services.TmuxClaudeCodeService"/>
+        <projectService 
+            serviceImplementation="com.github.recognized.intellijaiinlinemodify.ui.ProcessingIndicatorManager"/>
+        
+        <!-- Settings page -->
+        <applicationConfigurable 
+            parentId="tools"
+            instance="com.github.recognized.intellijaiinlinemodify.settings.PluginSettingsConfigurable"
+            id="com.github.recognized.intellijaiinlinemodify.settings.PluginSettingsConfigurable"
+            displayName="Claude Code Integration"/>
     </extensions>
+
+    <actions>
+        <!-- Main action: Send to Claude Code -->
+        <action 
+            id="ClaudeCode.SendToClaudeCode"
+            class="com.github.recognized.intellijaiinlinemodify.actions.SendToClaudeCodeAction"
+            text="Send to Claude Code"
+            description="Send selected code and prompt to Claude Code via tmux">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="ctrl shift ENTER"/>
+        </action>
+    </actions>
 </idea-plugin>
