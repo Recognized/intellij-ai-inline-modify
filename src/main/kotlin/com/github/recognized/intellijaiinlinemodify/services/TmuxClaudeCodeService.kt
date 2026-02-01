@@ -492,18 +492,38 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     /**
      * Check if Claude is clearly still processing (has progress indicators, spinner, etc.)
      * This is a passive check that doesn't send any input.
+     * 
+     * Layout when processing:
+     * <spinner> status message          (spinner at start of line, ABOVE the dashes)
+     * ──────────────────────────────── (dash separator line)
+     * ... content
+     * ──────────────────────────────── (dash separator line)
+     * ... something
+     * input prompt
      */
     private fun isClaudeClearlyProcessing(output: String): Boolean {
-        val lastLines = output.lines().takeLast(10).joinToString("\n")
+        val lines = output.lines()
+        val lastLines = lines.takeLast(15) // Look at last 20 lines to find the status area
         
-        // Look for common processing indicators
-        val processingPatterns = listOf(
-            """⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|✶|✷|✹|✸|✴|✦""",  // Spinner characters
-        )
+        // Find lines with dash separators (─)
+        val dashLinePattern = """^─{5,}$""".toRegex() // Line of dashes (at least 5)
         
-        return processingPatterns.any { pattern ->
-            pattern.toRegex().containsMatchIn(lastLines)
+        // Find the index of the first dash line
+        val firstDashIndex = lastLines.indexOfFirst { dashLinePattern.matches(it.trim()) }
+        
+        // Lines to check for spinner: lines ABOVE the first dash line
+        val linesToCheck = if (firstDashIndex > 0) {
+            // Get the few lines just above the first dash separator
+            lastLines.subList(maxOf(0, firstDashIndex - 3), firstDashIndex)
+        } else {
+            // Fallback: check last few non-empty lines if no dash line found
+            lastLines.filter { it.isNotBlank() }.takeLast(5)
         }
+        
+        // Spinner pattern - must be at the start of the line (after optional whitespace)
+        val spinnerStartPattern = """^\s*[⠁⠂⠃⠄⠅⠆⠇⠈⠉⠊⠋⠌⠍⠎⠏⠐⠑⠒⠓⠔⠕⠖⠗⠘⠙⠚⠛⠜⠝⠞⠟⠠⠡⠢⠣⠤⠥⠦⠧⠨⠩⠪⠫⠬⠭⠮⠯⠰⠱⠲⠳⠴⠵⠶⠷⠸⠹⠺⠻⠼⠽⠾⠿⡀⡁⡂⡃⡄⡅⡆⡇⡈⡉⡊⡋⡌⡍⡎⡏⡐⡑⡒⡓⡔⡕⡖⡗⡘⡙⡚⡛⡜⡝⡞⡟⡠⡡⡢⡣⡤⡥⡦⡧⡨⡩⡪⡫⡬⡭⡮⡯⡰⡱⡲⡳⡴⡵⡶⡷⡸⡹⡺⡻⡼⡽⡾⡿⢀⢁⢂⢃⢄⢅⢆⢇⢈⢉⢊⢋⢌⢍⢎⢏⢐⢑⢒⢓⢔⢕⢖⢗⢘⢙⢚⢛⢜⢝⢞⢟⢠⢡⢢⢣⢤⢥⢦⢧⢨⢩⢪⢫⢬⢭⢮⢯⢰⢱⢲⢳⢴⢵⢶⢷⢸⢹⢺⢻⢼⢽⢾⢿⣀⣁⣂⣃⣄⣅⣆⣇⣈⣉⣊⣋⣌⣍⣎⣏⣐⣑⣒⣓⣔⣕⣖⣗⣘⣙⣚⣛⣜⣝⣞⣟⣠⣡⣢⣣⣤⣥⣦⣧⣨⣩⣪⣫⣬⣭⣮⣯⣰⣱⣲⣳⣴⣵⣶⣷⣸⣹⣺⣻⣼⣽⣾⣿✶✷✸✹✺✻✼✽✾✿❀❁❂❃❇❈❉❊❋✦✧✩✪✫✬✭✮✯✰▁▂▃▄▅▆▇█▏▎▍▌▋▊▉◐◑◒◓◴◵◶◷○●◌◍◎⊶⊷▫▪□■▮▯⦾⦿⧇⧆←↖↑↗→↘↓↙↺↻]""".toRegex()
+        
+        return linesToCheck.any { line -> spinnerStartPattern.containsMatchIn(line) }
     }
     
     private suspend fun captureTerminalOutputAsync(): String = withContext(Dispatchers.IO) {
