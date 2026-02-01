@@ -284,6 +284,13 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     }
     
     private suspend fun verifyWindowsPrerequisites(): PrerequisiteResult {
+        // First, check if wsl.exe command exists at all
+        val wslExistsCheck = executeCommandAsync("where", "wsl")
+        if (wslExistsCheck.exitCode != 0 || wslExistsCheck.output.isBlank()) {
+            LOG.warn("WSL command not found - WSL is not installed")
+            return PrerequisiteResult.WslNotInstalled
+        }
+        
         // Check if WSL is installed and has a default distribution
         val wslCheck = executeCommandAsync("wsl", "--status")
         if (wslCheck.exitCode != 0) {
