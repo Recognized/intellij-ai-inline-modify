@@ -44,7 +44,7 @@ class PluginSettings : PersistentStateComponent<PluginSettings.State> {
 
     companion object {
         const val DEFAULT_SESSION_NAME = "claude-code"
-        const val DEFAULT_POLLING_INTERVAL = 1000L  // 1 second
+        const val DEFAULT_POLLING_INTERVAL = 500L
 
         fun getInstance(): PluginSettings {
             return ApplicationManager.getApplication().getService(PluginSettings::class.java)

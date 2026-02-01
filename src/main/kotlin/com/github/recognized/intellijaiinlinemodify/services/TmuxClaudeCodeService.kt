@@ -71,6 +71,7 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     private val isProcessing = MutableStateFlow(false)
     private var currentRequest: ClaudeCodeRequest? = null
     private var pollingJob: Job? = null
+    private var lastSeenSpinnerTime: Long? = null
     
     // Prerequisite verification state
     private var prerequisitesVerified = false
@@ -216,8 +217,20 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         val prompt = formatPrompt(request)
         val escapedPrompt = escapeForTmux(prompt)
         
-        executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, escapedPrompt, "Enter")
+        // Send prompt as literal text using -l flag (preserves newlines)
+        executeTmuxCommandAsync("send-keys", "-l", "-t", settings.tmuxSessionName, escapedPrompt)
+        
+        // Small delay to ensure text is received
+        delay(100)
+        
+        // Send Enter separately to submit the prompt
+        executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, "Enter")
+        
         LOG.info("Sent prompt to Claude Code: ${request.prompt.take(50)}...")
+        
+        // Wait for Claude to acknowledge the input and start processing
+        delay(500)
+        
         return true
     }
 
@@ -256,13 +269,49 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         // Check if session exists
         val checkResult = executeTmuxCommandAsync("has-session", "-t", sessionName)
         if (checkResult != 0) {
-            // Create new session with claude (using login shell to ensure PATH includes user dirs)
-            LOG.info("Creating new tmux session: $sessionName")
-            executeTmuxCommandAsync("new-session", "-d", "-s", sessionName, "bash", "-lc", "claude")
+            // Get project directory and convert to appropriate path
+            val projectPath = getProjectPathForTmux()
+            
+            // Create new session with claude in the project directory
+            LOG.info("Creating new tmux session: $sessionName in directory: $projectPath")
+            executeTmuxCommandAsync("new-session", "-d", "-s", sessionName, "-c", projectPath, "bash", "-lc", "claude")
+            
             // Wait a bit for Claude to initialize (non-blocking delay)
-            delay(2000)
+            delay(3000)
+            
+            // Send Enter presses to auto-trust the project folder
+            LOG.info("Sending Enter presses to auto-trust project folder")
+            repeat(5) {
+                executeTmuxCommandAsync("send-keys", "-t", sessionName, "Enter")
+                delay(500)
+            }
+            
+            // Wait a bit more for Claude to settle after trust prompts
+            delay(1000)
         }
         return true
+    }
+    
+    /**
+     * Get the project path in a format suitable for tmux.
+     * On Windows, converts Windows path to WSL path (e.g., E:\foo -> /mnt/e/foo)
+     */
+    private fun getProjectPathForTmux(): String {
+        val basePath = project.basePath ?: return "~"
+        
+        return if (SystemInfo.isWindows) {
+            // Convert Windows path to WSL path
+            // E:\IdeaProjects\project -> /mnt/e/IdeaProjects/project
+            val windowsPath = basePath.replace("\\", "/")
+            if (windowsPath.length >= 2 && windowsPath[1] == ':') {
+                val driveLetter = windowsPath[0].lowercaseChar()
+                "/mnt/$driveLetter${windowsPath.substring(2)}"
+            } else {
+                windowsPath
+            }
+        } else {
+            basePath
+        }
     }
     
     /**
@@ -402,6 +451,10 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     private fun startPolling() {
         val pollingInterval = settings.pollingIntervalMs
         pollingJob = serviceScope.launch {
+            // Initial delay to give Claude time to acknowledge input and start processing
+            // This prevents premature probing before Claude has even started
+            delay(2000)
+            
             while (isActive) {
                 delay(pollingInterval)
                 val shouldContinue = checkClaudeStatusAsync()
@@ -423,11 +476,24 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         val output = captureTerminalOutputAsync()
         
         // Check for stall patterns first (Y/n prompts, etc.)
-        if (isClaudeStalled(output)) {
-            LOG.info("Claude Code is stalled - needs user input")
+        // Check for prompts that need auto-acceptance
+        val autoResponse = getAutoResponseForPrompt(output)
+        if (autoResponse != null) {
+            LOG.info("Claude Code needs input - auto-responding with: $autoResponse")
             currentRequest?.indicatorId?.let {
                 withContext(Dispatchers.EDT) {
                     indicatorManager.updateState(it, IndicatorState.STALLED)
+                }
+            }
+            // Send the auto-response
+            executeTmuxCommandAsync("send-keys", "-l", "-t", settings.tmuxSessionName, autoResponse)
+            delay(100)
+            executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, "Enter")
+            
+            // Update indicator back to processing
+            currentRequest?.indicatorId?.let {
+                withContext(Dispatchers.EDT) {
+                    indicatorManager.updateState(it, IndicatorState.PROCESSING)
                 }
             }
             return true // Continue polling
@@ -442,41 +508,34 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         
         return true // Continue polling
     }
+
+    private suspend fun probeClaudeIdleAsync(): Boolean {
+        // First, do a passive check to see if Claude is clearly still processing
+        // Look for indicators that Claude is actively working
+        val preOutput = captureTerminalOutputAsync()
+        if (isClaudeClearlyProcessing(preOutput)) {
+            lastSeenSpinnerTime = System.currentTimeMillis()
+            LOG.debug("Claude is clearly still processing, skipping active probe")
+            return false
+        }
+        return System.currentTimeMillis() - (lastSeenSpinnerTime ?: 0) > 2000
+    }
     
     /**
-     * Actively probe if Claude is idle by sending '/' and checking for command menu.
-     * This is more reliable than passive pattern matching.
-     * 
-     * When Claude is at the input prompt, sending '/' shows a command menu like:
-     * ❯ /
-     * ────────────────────────────────────────────────────────
-     *   /add-dir                Add a new working directory
-     *   /agents                 Manage agent configurations
-     *   /clear                  Clear conversation history...
-     *   ...
+     * Check if Claude is clearly still processing (has progress indicators, spinner, etc.)
+     * This is a passive check that doesn't send any input.
      */
-    private suspend fun probeClaudeIdleAsync(): Boolean {
-        val sessionName = settings.tmuxSessionName
+    private fun isClaudeClearlyProcessing(output: String): Boolean {
+        val lastLines = output.lines().takeLast(10).joinToString("\n")
         
-        // Send '/' to trigger command menu
-        executeTmuxCommandAsync("send-keys", "-t", sessionName, "/")
+        // Look for common processing indicators
+        val processingPatterns = listOf(
+            """⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|✶|✷|✹|✸|✴|✦""",  // Spinner characters
+        )
         
-        // Wait for UI to update
-        delay(150)
-        
-        // Capture the output
-        val output = captureTerminalOutputAsync()
-        
-        // Check if command menu appeared
-        val isIdle = isCommandMenuVisible(output)
-        
-        // Clean up: send Escape to close menu and clear the '/'
-        executeTmuxCommandAsync("send-keys", "-t", sessionName, "Escape")
-        
-        // Small delay to let the UI settle
-        delay(50)
-        
-        return isIdle
+        return processingPatterns.any { pattern ->
+            pattern.toRegex().containsMatchIn(lastLines)
+        }
     }
     
     /**
@@ -536,32 +595,74 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         result.toString()
     }
 
-    private fun isClaudeStalled(output: String): Boolean {
-        // Claude is stalled when it's asking questions DURING processing.
-        // This happens when Claude needs user confirmation for actions like:
-        // - File modifications (Y/n)
-        // - Permission requests
-        // - Numbered choice selections
+    /**
+     * Detect prompts that need user input and return the appropriate auto-response.
+     * Returns null if no auto-response is needed.
+     */
+    private fun getAutoResponseForPrompt(output: String): String? {
+        val lastLines = output.lines().takeLast(10).joinToString("\n")
         
-        // Look for patterns indicating Claude needs user input during processing
-        val stallPatterns = listOf(
-            """(?i)\(Y/n\)""",           // Y/n prompts
-            """(?i)\(y/N\)""",           // y/N prompts  
-            """(?i)yes/no""",            // yes/no prompts
-            """(?i)continue\?""",        // continue? prompts
-            """(?i)proceed\?""",         // proceed? prompts
-            """\[\d+\]\s""",             // numbered options like [1], [2] (with trailing space to avoid false positives)
-            """(?i)allow\s+this""",      // allow this action prompts
-            """(?i)approve""",           // approve prompts
-            """(?i)do you want to"""     // "do you want to..." questions
-        )
-        
-        val lastLines = output.lines().takeLast(15).joinToString("\n")
-        return stallPatterns.any { pattern ->
-            pattern.toRegex().containsMatchIn(lastLines)
+        // Check for edit confirmation prompts with numbered choices:
+        // "Do you want to make this edit to X?"
+        // ❯ 1. Yes
+        //   2. Yes, allow all edits...
+        //   3. No
+        if (lastLines.contains("Do you want to", ignoreCase = true) && 
+            lastLines.contains("edit", ignoreCase = true)) {
+            // Look for numbered options
+            if (Regex("""[❯>]?\s*1\.\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines)) {
+                LOG.info("Detected edit confirmation prompt - selecting Yes (1)")
+                return "1"
+            }
         }
+        
+        // Check for bash command execution prompts:
+        // "Do you want to execute this bash command?"
+        // Similar format with 1. Yes, 2. Yes allow all, 3. No
+        if (lastLines.contains("Do you want to", ignoreCase = true) && 
+            (lastLines.contains("execute", ignoreCase = true) || 
+             lastLines.contains("command", ignoreCase = true) ||
+             lastLines.contains("bash", ignoreCase = true))) {
+            if (Regex("""[❯>]?\s*1\.\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines)) {
+                LOG.info("Detected command execution prompt - selecting Yes (1)")
+                return "1"
+            }
+        }
+        
+        // Generic numbered choice where option 1 is "Yes"
+        if (Regex("""[❯>]\s*1\.\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines) &&
+            Regex("""\d\.\s*No""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines)) {
+            LOG.info("Detected generic Yes/No numbered prompt - selecting Yes (1)")
+            return "1"
+        }
+        
+        // Check for Y/n prompts (capital Y means Yes is default)
+        if (Regex("""\(Y/n\)""").containsMatchIn(lastLines)) {
+            LOG.info("Detected Y/n prompt - selecting Yes")
+            return "y"
+        }
+        
+        // Check for y/N prompts (capital N means No is default, but we want Yes)
+        if (Regex("""\(y/N\)""").containsMatchIn(lastLines)) {
+            LOG.info("Detected y/N prompt - selecting Yes")
+            return "y"
+        }
+        
+        // Check for "continue?" or "proceed?" prompts
+        if (Regex("""(?i)(continue|proceed)\s*\?""").containsMatchIn(lastLines)) {
+            LOG.info("Detected continue/proceed prompt - selecting Yes")
+            return "y"
+        }
+        
+        // Check for "allow this" or approval prompts
+        if (Regex("""(?i)(allow\s+(this|all)|approve)""").containsMatchIn(lastLines)) {
+            LOG.info("Detected allow/approve prompt - selecting Yes")
+            return "y"
+        }
+        
+        return null
     }
-
+    
     private suspend fun onRequestCompletedAsync() {
         stopPolling()
         
