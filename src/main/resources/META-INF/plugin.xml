@@ -25,6 +25,11 @@
             instance="com.github.recognized.intellijaiinlinemodify.settings.PluginSettingsConfigurable"
             id="com.github.recognized.intellijaiinlinemodify.settings.PluginSettingsConfigurable"
             displayName="Claude Code Integration"/>
+        
+        <!-- Notification group for error and status notifications -->
+        <notificationGroup 
+            id="Claude Code Notifications"
+            displayType="BALLOON"/>
     </extensions>
 
     <actions>

@@ -1,8 +1,11 @@
 package com.github.recognized.intellijaiinlinemodify.services
 
+import com.github.recognized.intellijaiinlinemodify.MyBundle
 import com.github.recognized.intellijaiinlinemodify.settings.PluginSettings
 import com.github.recognized.intellijaiinlinemodify.ui.IndicatorState
 import com.github.recognized.intellijaiinlinemodify.ui.ProcessingIndicatorManager
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
@@ -18,6 +21,31 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
 import java.io.InputStreamReader
+
+/**
+ * Result of prerequisite verification.
+ */
+sealed class PrerequisiteResult {
+    object Ready : PrerequisiteResult()
+    object WslNotInstalled : PrerequisiteResult()
+    object WslNoDistribution : PrerequisiteResult()
+    object TmuxNotInstalled : PrerequisiteResult()
+    object ClaudeNotInstalled : PrerequisiteResult()
+    data class UnknownError(val message: String) : PrerequisiteResult()
+    
+    fun getErrorMessage(): String? = when (this) {
+        is Ready -> null
+        is WslNotInstalled -> MyBundle.message("prerequisite.wsl.notInstalled")
+        is WslNoDistribution -> MyBundle.message("prerequisite.wsl.noDistro")
+        is TmuxNotInstalled -> if (SystemInfo.isWindows) {
+            MyBundle.message("prerequisite.tmux.notInstalled")
+        } else {
+            MyBundle.message("prerequisite.tmux.notInstalledUnix")
+        }
+        is ClaudeNotInstalled -> MyBundle.message("prerequisite.claude.notInstalled")
+        is UnknownError -> message
+    }
+}
 
 private val LOG = logger<TmuxClaudeCodeService>()
 
@@ -43,6 +71,10 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     private val isProcessing = MutableStateFlow(false)
     private var currentRequest: ClaudeCodeRequest? = null
     private var pollingJob: Job? = null
+    
+    // Prerequisite verification state
+    private var prerequisitesVerified = false
+    private var lastPrerequisiteResult: PrerequisiteResult = PrerequisiteResult.Ready
 
     private val settings: PluginSettings
         get() = PluginSettings.getInstance()
@@ -151,21 +183,42 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             }
         }
         
-        sendToClaudeCodeAsync(request)
+        val sent = sendToClaudeCodeAsync(request)
+        if (!sent) {
+            // Prerequisites failed - clean up and abort
+            LOG.warn("Failed to send request - prerequisites not met")
+            request.indicatorId?.let { 
+                withContext(Dispatchers.EDT) {
+                    indicatorManager.removeIndicator(it)
+                }
+            }
+            stateMutex.withLock {
+                currentRequest = null
+                isProcessing.value = false
+            }
+            return
+        }
+        
         startPolling()
         
         // Wait for completion (polling job will complete this)
         pollingJob?.join()
     }
 
-    private suspend fun sendToClaudeCodeAsync(request: ClaudeCodeRequest) {
-        ensureSessionExistsAsync()
+    /**
+     * Send a request to Claude Code. Returns true if successful, false if prerequisites failed.
+     */
+    private suspend fun sendToClaudeCodeAsync(request: ClaudeCodeRequest): Boolean {
+        if (!ensureSessionExistsAsync()) {
+            return false
+        }
         
         val prompt = formatPrompt(request)
         val escapedPrompt = escapeForTmux(prompt)
         
         executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, escapedPrompt, "Enter")
         LOG.info("Sent prompt to Claude Code: ${request.prompt.take(50)}...")
+        return true
     }
 
     private fun formatPrompt(request: ClaudeCodeRequest): String {
@@ -185,7 +238,19 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             .replace("`", "\\`")
     }
 
-    private suspend fun ensureSessionExistsAsync() {
+    private suspend fun ensureSessionExistsAsync(): Boolean {
+        // Verify prerequisites first (cached after first successful check)
+        if (!prerequisitesVerified) {
+            val result = verifyPrerequisitesAsync()
+            if (result !is PrerequisiteResult.Ready) {
+                lastPrerequisiteResult = result
+                showPrerequisiteError(result)
+                return false
+            }
+            prerequisitesVerified = true
+            lastPrerequisiteResult = result
+        }
+        
         val sessionName = settings.tmuxSessionName
         
         // Check if session exists
@@ -197,6 +262,133 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             // Wait a bit for Claude to initialize (non-blocking delay)
             delay(2000)
         }
+        return true
+    }
+    
+    /**
+     * Verify all prerequisites are met for running Claude Code.
+     * On Windows: checks WSL, tmux in WSL, claude in WSL
+     * On Unix: checks tmux, claude
+     */
+    suspend fun verifyPrerequisitesAsync(): PrerequisiteResult = withContext(Dispatchers.IO) {
+        try {
+            if (SystemInfo.isWindows) {
+                verifyWindowsPrerequisites()
+            } else {
+                verifyUnixPrerequisites()
+            }
+        } catch (e: Exception) {
+            LOG.error("Error verifying prerequisites", e)
+            PrerequisiteResult.UnknownError(e.message ?: "Unknown error during verification")
+        }
+    }
+    
+    private suspend fun verifyWindowsPrerequisites(): PrerequisiteResult {
+        // Check if WSL is installed and has a default distribution
+        val wslCheck = executeCommandAsync("wsl", "--status")
+        if (wslCheck.exitCode != 0) {
+            // Try alternative check - just see if wsl command exists and responds
+            val wslListCheck = executeCommandAsync("wsl", "--list", "--quiet")
+            if (wslListCheck.exitCode != 0) {
+                LOG.warn("WSL not installed or not properly configured")
+                return PrerequisiteResult.WslNotInstalled
+            }
+            // Check if there's at least one distribution
+            if (wslListCheck.output.isBlank()) {
+                LOG.warn("No WSL distribution found")
+                return PrerequisiteResult.WslNoDistribution
+            }
+        }
+        
+        // Check if tmux is installed in WSL
+        val tmuxCheck = executeCommandAsync("wsl", "which", "tmux")
+        if (tmuxCheck.exitCode != 0 || tmuxCheck.output.isBlank()) {
+            LOG.warn("tmux not installed in WSL")
+            return PrerequisiteResult.TmuxNotInstalled
+        }
+        
+        // Check if claude CLI is installed in WSL
+        val claudeCheck = executeCommandAsync("wsl", "which", "claude")
+        if (claudeCheck.exitCode != 0 || claudeCheck.output.isBlank()) {
+            LOG.warn("Claude CLI not installed in WSL")
+            return PrerequisiteResult.ClaudeNotInstalled
+        }
+        
+        LOG.info("All Windows/WSL prerequisites verified successfully")
+        return PrerequisiteResult.Ready
+    }
+    
+    private suspend fun verifyUnixPrerequisites(): PrerequisiteResult {
+        // Check if tmux is installed
+        val tmuxCheck = executeCommandAsync("which", "tmux")
+        if (tmuxCheck.exitCode != 0 || tmuxCheck.output.isBlank()) {
+            LOG.warn("tmux not installed")
+            return PrerequisiteResult.TmuxNotInstalled
+        }
+        
+        // Check if claude CLI is installed
+        val claudeCheck = executeCommandAsync("which", "claude")
+        if (claudeCheck.exitCode != 0 || claudeCheck.output.isBlank()) {
+            LOG.warn("Claude CLI not installed")
+            return PrerequisiteResult.ClaudeNotInstalled
+        }
+        
+        LOG.info("All Unix prerequisites verified successfully")
+        return PrerequisiteResult.Ready
+    }
+    
+    private data class CommandResult(val exitCode: Int, val output: String)
+    
+    private suspend fun executeCommandAsync(vararg args: String): CommandResult = withContext(Dispatchers.IO) {
+        try {
+            val process = ProcessBuilder(args.toList())
+                .redirectErrorStream(true)
+                .start()
+            
+            val output = StringBuilder()
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                reader.lines().forEach { line -> output.appendLine(line) }
+            }
+            
+            // Wait with timeout
+            withTimeoutOrNull(10000) {
+                while (process.isAlive) {
+                    delay(50)
+                }
+            }
+            
+            val exitCode = if (process.isAlive) {
+                process.destroyForcibly()
+                -1
+            } else {
+                process.exitValue()
+            }
+            
+            CommandResult(exitCode, output.toString().trim())
+        } catch (e: Exception) {
+            LOG.debug("Command execution failed: ${args.joinToString(" ")}", e)
+            CommandResult(-1, "")
+        }
+    }
+    
+    private fun showPrerequisiteError(result: PrerequisiteResult) {
+        val message = result.getErrorMessage() ?: return
+        
+        NotificationGroupManager.getInstance()
+            .getNotificationGroup("Claude Code Notifications")
+            .createNotification(
+                MyBundle.message("notification.title"),
+                message,
+                NotificationType.ERROR
+            )
+            .notify(project)
+    }
+    
+    /**
+     * Force re-verification of prerequisites (e.g., after user installs missing components).
+     */
+    fun resetPrerequisiteCheck() {
+        prerequisitesVerified = false
     }
 
     private fun startPolling() {
