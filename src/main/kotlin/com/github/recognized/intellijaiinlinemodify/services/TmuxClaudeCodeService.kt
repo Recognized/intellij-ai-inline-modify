@@ -256,9 +256,9 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         // Check if session exists
         val checkResult = executeTmuxCommandAsync("has-session", "-t", sessionName)
         if (checkResult != 0) {
-            // Create new session with claude
+            // Create new session with claude (using login shell to ensure PATH includes user dirs)
             LOG.info("Creating new tmux session: $sessionName")
-            executeTmuxCommandAsync("new-session", "-d", "-s", sessionName, "claude")
+            executeTmuxCommandAsync("new-session", "-d", "-s", sessionName, "bash", "-lc", "claude")
             // Wait a bit for Claude to initialize (non-blocking delay)
             delay(2000)
         }
@@ -307,15 +307,16 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             }
         }
         
-        // Check if tmux is installed in WSL
-        val tmuxCheck = executeCommandAsync("wsl", "which", "tmux")
+        // Check if tmux is installed in WSL (using login shell to ensure PATH is loaded)
+        val tmuxCheck = executeCommandAsync("wsl", "--", "bash", "-lc", "which tmux")
         if (tmuxCheck.exitCode != 0 || tmuxCheck.output.isBlank()) {
             LOG.warn("tmux not installed in WSL")
             return PrerequisiteResult.TmuxNotInstalled
         }
         
-        // Check if claude CLI is installed in WSL
-        val claudeCheck = executeCommandAsync("wsl", "which", "claude")
+        // Check if claude CLI is installed in WSL (using login shell to ensure user PATH is loaded)
+        // Claude CLI is often installed via npm in user-specific dirs like ~/.local/bin or ~/.npm-global/bin
+        val claudeCheck = executeCommandAsync("wsl", "--", "bash", "-lc", "which claude")
         if (claudeCheck.exitCode != 0 || claudeCheck.output.isBlank()) {
             LOG.warn("Claude CLI not installed in WSL")
             return PrerequisiteResult.ClaudeNotInstalled
