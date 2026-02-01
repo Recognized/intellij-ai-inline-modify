@@ -443,13 +443,6 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             )
             .notify(project)
     }
-    
-    /**
-     * Force re-verification of prerequisites (e.g., after user installs missing components).
-     */
-    fun resetPrerequisiteCheck() {
-        prerequisitesVerified = false
-    }
 
     private fun startPolling() {
         val pollingInterval = settings.pollingIntervalMs
@@ -475,34 +468,6 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
      * Check Claude status and return whether to continue polling.
      */
     private suspend fun checkClaudeStatusAsync(): Boolean {
-        // First, do a quick passive check of the terminal output
-        val output = captureTerminalOutputAsync()
-        
-        // Check for stall patterns first (Y/n prompts, etc.)
-        // Check for prompts that need auto-acceptance
-        val autoResponse = getAutoResponseForPrompt(output)
-        if (autoResponse != null) {
-            LOG.info("Claude Code needs input - auto-responding with: $autoResponse")
-            currentRequest?.indicatorId?.let {
-                withContext(Dispatchers.EDT) {
-                    indicatorManager.updateState(it, IndicatorState.STALLED)
-                }
-            }
-            // Send the auto-response
-            executeTmuxCommandAsync("send-keys", "-l", "-t", settings.tmuxSessionName, autoResponse)
-            delay(100)
-            executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, "Enter")
-            
-            // Update indicator back to processing
-            currentRequest?.indicatorId?.let {
-                withContext(Dispatchers.EDT) {
-                    indicatorManager.updateState(it, IndicatorState.PROCESSING)
-                }
-            }
-            return true // Continue polling
-        }
-        
-        // Use active probe to check if Claude is idle (at input prompt)
         if (probeClaudeIdleAsync()) {
             LOG.info("Claude Code completed task")
             onRequestCompletedAsync()
@@ -541,41 +506,6 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         }
     }
     
-    /**
-     * Check if the Claude command menu is visible in the output.
-     * The menu shows commands like /add-dir, /agents, /clear, /config, etc.
-     */
-    private fun isCommandMenuVisible(output: String): Boolean {
-        // Look for known Claude commands in the output
-        val commandPatterns = listOf(
-            """/add-dir""",
-            """/agents""",
-            """/clear""",
-            """/compact""",
-            """/config""",
-            """/help""",
-            """/init""",
-            """/login""",
-            """/logout""",
-            """/mcp""",
-            """/memory""",
-            """/model""",
-            """/permissions""",
-            """/pr-comments""",
-            """/review""",
-            """/status""",
-            """/terminal-setup""",
-            """/vim"""
-        )
-        
-        val lastLines = output.lines().takeLast(25).joinToString("\n")
-        // If at least 3 commands are visible, we're likely looking at the menu
-        val matchCount = commandPatterns.count { pattern ->
-            lastLines.contains(pattern)
-        }
-        return matchCount >= 3
-    }
-
     private suspend fun captureTerminalOutputAsync(): String = withContext(Dispatchers.IO) {
         val result = StringBuilder()
         val process = createTmuxProcess("capture-pane", "-t", settings.tmuxSessionName, "-p")
@@ -598,74 +528,6 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         result.toString()
     }
 
-    /**
-     * Detect prompts that need user input and return the appropriate auto-response.
-     * Returns null if no auto-response is needed.
-     */
-    private fun getAutoResponseForPrompt(output: String): String? {
-        val lastLines = output.lines().takeLast(10).joinToString("\n")
-        
-        // Check for edit confirmation prompts with numbered choices:
-        // "Do you want to make this edit to X?"
-        // ❯ 1. Yes
-        //   2. Yes, allow all edits...
-        //   3. No
-        if (lastLines.contains("Do you want to", ignoreCase = true) && 
-            lastLines.contains("edit", ignoreCase = true)) {
-            // Look for numbered options
-            if (Regex("""[❯>]?\s*1\.\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines)) {
-                LOG.info("Detected edit confirmation prompt - selecting Yes (1)")
-                return "1"
-            }
-        }
-        
-        // Check for bash command execution prompts:
-        // "Do you want to execute this bash command?"
-        // Similar format with 1. Yes, 2. Yes allow all, 3. No
-        if (lastLines.contains("Do you want to", ignoreCase = true) && 
-            (lastLines.contains("execute", ignoreCase = true) || 
-             lastLines.contains("command", ignoreCase = true) ||
-             lastLines.contains("bash", ignoreCase = true))) {
-            if (Regex("""[❯>]?\s*1\.\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines)) {
-                LOG.info("Detected command execution prompt - selecting Yes (1)")
-                return "1"
-            }
-        }
-        
-        // Generic numbered choice where option 1 is "Yes"
-        if (Regex("""[❯>]\s*1\.\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines) &&
-            Regex("""\d\.\s*No""", RegexOption.IGNORE_CASE).containsMatchIn(lastLines)) {
-            LOG.info("Detected generic Yes/No numbered prompt - selecting Yes (1)")
-            return "1"
-        }
-        
-        // Check for Y/n prompts (capital Y means Yes is default)
-        if (Regex("""\(Y/n\)""").containsMatchIn(lastLines)) {
-            LOG.info("Detected Y/n prompt - selecting Yes")
-            return "y"
-        }
-        
-        // Check for y/N prompts (capital N means No is default, but we want Yes)
-        if (Regex("""\(y/N\)""").containsMatchIn(lastLines)) {
-            LOG.info("Detected y/N prompt - selecting Yes")
-            return "y"
-        }
-        
-        // Check for "continue?" or "proceed?" prompts
-        if (Regex("""(?i)(continue|proceed)\s*\?""").containsMatchIn(lastLines)) {
-            LOG.info("Detected continue/proceed prompt - selecting Yes")
-            return "y"
-        }
-        
-        // Check for "allow this" or approval prompts
-        if (Regex("""(?i)(allow\s+(this|all)|approve)""").containsMatchIn(lastLines)) {
-            LOG.info("Detected allow/approve prompt - selecting Yes")
-            return "y"
-        }
-        
-        return null
-    }
-    
     private suspend fun onRequestCompletedAsync() {
         stopPolling()
         
