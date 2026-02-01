@@ -6,6 +6,7 @@ import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.components.JBTextField
 import java.awt.Dimension
+import java.awt.event.ActionListener
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import javax.swing.BorderFactory
@@ -60,19 +61,21 @@ object PromptPopup {
         popup: JBPopup,
         onSubmit: (String) -> Unit
     ) {
+        // Use ActionListener for Enter key - this is the standard Swing way
+        // and works reliably in IntelliJ popups where KeyListener may not receive Enter events
+        textField.addActionListener(ActionListener {
+            val text = textField.text.trim()
+            if (text.isNotEmpty()) {
+                popup.closeOk(null)
+                onSubmit(text)
+            }
+        })
+        
+        // Keep KeyListener only for Escape handling
         textField.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
-                when (e.keyCode) {
-                    KeyEvent.VK_ENTER -> {
-                        val text = textField.text.trim()
-                        if (text.isNotEmpty()) {
-                            popup.closeOk(e)
-                            onSubmit(text)
-                        }
-                    }
-                    KeyEvent.VK_ESCAPE -> {
-                        popup.cancel()
-                    }
+                if (e.keyCode == KeyEvent.VK_ESCAPE) {
+                    popup.cancel()
                 }
             }
         })
