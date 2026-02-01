@@ -53,8 +53,14 @@ class ProcessingIndicatorManager(private val project: Project) : Disposable {
     }
 
     fun removeIndicator(id: Long) {
-        LOG.info("Removing indicator #$id (highlighting will be cleared)")
-        indicators.remove(id)?.dispose()
+        LOG.info("Removing indicator #$id (highlighting will be cleared), existing indicators: ${indicators.keys}")
+        val indicator = indicators.remove(id)
+        if (indicator != null) {
+            LOG.info("Found and removing indicator #$id")
+            indicator.dispose()
+        } else {
+            LOG.warn("Indicator #$id was not found in the map!")
+        }
     }
 
     fun removeAllIndicators() {
@@ -88,6 +94,8 @@ class ProcessingIndicator(
     private var highlighter: RangeHighlighter? = null
     private var inlay: Inlay<*>? = null
     private var currentState: IndicatorState = IndicatorState.QUEUED
+    @Volatile
+    private var disposed = false
 
     companion object {
         // Colors for different states (background highlighting)
@@ -106,12 +114,20 @@ class ProcessingIndicator(
     }
 
     fun show(state: IndicatorState) {
+        if (disposed) {
+            LOG.warn("Attempted to show disposed indicator #$id")
+            return
+        }
         currentState = state
         createHighlighter()
         createInlinePromptHint()
     }
 
     fun updateState(state: IndicatorState) {
+        if (disposed) {
+            LOG.warn("Attempted to update state of disposed indicator #$id")
+            return
+        }
         if (currentState != state) {
             currentState = state
             removeHighlighter()
@@ -189,22 +205,40 @@ class ProcessingIndicator(
     }
 
     private fun removeHighlighter() {
-        highlighter?.let { 
-            LOG.debug("Removing highlighter for indicator #$id")
-            editor.markupModel.removeHighlighter(it)
-        }
+        val currentHighlighter = highlighter
         highlighter = null
+        currentHighlighter?.let { 
+            LOG.info("Removing highlighter for indicator #$id, isValid=${it.isValid}")
+            try {
+                if (it.isValid) {
+                    editor.markupModel.removeHighlighter(it)
+                }
+            } catch (e: Exception) {
+                LOG.warn("Failed to remove highlighter for indicator #$id", e)
+            }
+        }
     }
     
     private fun removeInlay() {
-        inlay?.let {
-            LOG.debug("Removing inline prompt hint for indicator #$id")
-            it.dispose()
-        }
+        val currentInlay = inlay
         inlay = null
+        currentInlay?.let {
+            LOG.info("Removing inline prompt hint for indicator #$id, isValid=${it.isValid}")
+            try {
+                // Always try to dispose, even if marked invalid - the platform will handle it
+                it.dispose()
+            } catch (e: Exception) {
+                LOG.warn("Failed to dispose inlay for indicator #$id", e)
+            }
+        }
     }
 
     fun dispose() {
+        if (disposed) {
+            LOG.warn("Indicator #$id already disposed, skipping")
+            return
+        }
+        disposed = true
         LOG.info("Disposing indicator #$id (removing highlight and inline hint)")
         removeHighlighter()
         removeInlay()

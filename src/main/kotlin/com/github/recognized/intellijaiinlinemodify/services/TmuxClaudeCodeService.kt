@@ -446,6 +446,9 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
 
     private fun startPolling() {
         val pollingInterval = settings.pollingIntervalMs
+        // Initialize lastSeenSpinnerTime to now to prevent premature idle detection
+        lastSeenSpinnerTime = System.currentTimeMillis()
+        
         pollingJob = serviceScope.launch {
             // Initial delay to give Claude time to acknowledge input and start processing
             // This prevents premature probing before Claude has even started
@@ -462,6 +465,7 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     private fun stopPolling() {
         pollingJob?.cancel()
         pollingJob = null
+        lastSeenSpinnerTime = null
     }
 
     /**
@@ -551,10 +555,17 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     private suspend fun onRequestCompletedAsync() {
         stopPolling()
         
-        currentRequest?.let { request ->
-            request.indicatorId?.let { 
+        val request = currentRequest
+        if (request == null) {
+            LOG.warn("onRequestCompletedAsync called but currentRequest is null!")
+        } else {
+            val indicatorId = request.indicatorId
+            if (indicatorId == null) {
+                LOG.warn("onRequestCompletedAsync: request has no indicatorId!")
+            } else {
+                LOG.info("onRequestCompletedAsync: removing indicator #$indicatorId")
                 withContext(Dispatchers.EDT) {
-                    indicatorManager.removeIndicator(it)
+                    indicatorManager.removeIndicator(indicatorId)
                 }
             }
             
