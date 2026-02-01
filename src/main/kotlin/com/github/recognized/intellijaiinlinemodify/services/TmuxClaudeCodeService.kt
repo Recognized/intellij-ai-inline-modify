@@ -14,12 +14,15 @@ import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtil
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 
 /**
@@ -672,11 +675,35 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
                     indicatorManager.removeIndicator(it)
                 }
             }
+            
+            // Refresh the file from disk to load Claude's changes
+            refreshFileFromDisk(request.filePath)
         }
         
         stateMutex.withLock {
             currentRequest = null
             isProcessing.value = false
+        }
+    }
+    
+    /**
+     * Refresh a file from disk to load external changes (made by Claude).
+     */
+    private suspend fun refreshFileFromDisk(filePath: String) {
+        withContext(Dispatchers.IO) {
+            try {
+                val file = File(filePath)
+                if (file.exists()) {
+                    val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file)
+                    virtualFile?.let { vf ->
+                        // Force refresh from disk, not from cache
+                        VfsUtil.markDirtyAndRefresh(false, false, false, vf)
+                        LOG.info("Refreshed file from disk: $filePath")
+                    }
+                }
+            } catch (e: Exception) {
+                LOG.warn("Failed to refresh file from disk: $filePath", e)
+            }
         }
     }
 

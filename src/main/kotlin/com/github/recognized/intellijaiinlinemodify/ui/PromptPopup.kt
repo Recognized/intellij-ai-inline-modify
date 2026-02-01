@@ -5,21 +5,19 @@ import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.ui.popup.JBPopup
 import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.ui.JBColor
-import com.intellij.ui.components.JBTextField
+import com.intellij.ui.components.JBScrollPane
 import com.intellij.util.ui.JBUI
 import java.awt.*
-import java.awt.event.ActionListener
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
 import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.geom.RoundRectangle2D
 import javax.swing.*
-import javax.swing.border.EmptyBorder
 
 /**
- * Stylish popup that appears on the right side of the editor for entering prompts.
- * Features a modern, minimal design with smooth styling.
+ * Stylish popup that appears on the left side of the editor for entering prompts.
+ * Features a modern, minimal design with smooth styling and multiline input support.
  */
 object PromptPopup {
 
@@ -48,38 +46,58 @@ object PromptPopup {
         Color(140, 145, 160),  // Light: subtle gray
         Color(120, 125, 140)    // Dark: muted hint text
     )
+    private val TEXT_CODE = JBColor(
+        Color(80, 90, 110),    // Light: code preview text
+        Color(160, 170, 190)    // Dark: code preview text
+    )
     private val ACCENT = JBColor(
         Color(80, 120, 200),   // Light: blue accent
         Color(110, 160, 255)    // Dark: bright blue accent
     )
+    private val SELECTION_BG = JBColor(
+        Color(235, 240, 250),  // Light: subtle highlight
+        Color(55, 60, 72)       // Dark: subtle highlight
+    )
 
-    fun show(editor: Editor, onSubmit: (String) -> Unit) {
-        val textField = createTextField()
-        val panel = createStyledPanel(textField)
+    /**
+     * Selection context to display in the popup
+     */
+    data class SelectionContext(
+        val startLine: Int,
+        val endLine: Int,
+        val selectedText: String
+    )
+
+    fun show(editor: Editor, selectionContext: SelectionContext?, onSubmit: (String) -> Unit) {
+        val textArea = createTextArea()
+        val panel = createStyledPanel(textArea, selectionContext)
         
         val popup = JBPopupFactory.getInstance()
-            .createComponentPopupBuilder(panel, textField)
+            .createComponentPopupBuilder(panel, textArea)
             .setRequestFocus(true)
             .setFocusable(true)
             .setMovable(true)
-            .setResizable(false)
+            .setResizable(true)
             .setCancelOnClickOutside(true)
             .setCancelOnOtherWindowOpen(true)
             .setCancelKeyEnabled(true)
             .createPopup()
 
-        setupKeyListeners(textField, popup, onSubmit)
-        showPopupAtRightEdge(popup, editor)
+        setupKeyListeners(textArea, popup, onSubmit)
+        showPopupAtLeftEdge(popup, editor)
     }
 
-    private fun createTextField(): JBTextField {
-        return object : JBTextField() {
+    private fun createTextArea(): JTextArea {
+        return object : JTextArea() {
             init {
                 font = Font("JetBrains Mono", Font.PLAIN, JBUI.scaleFontSize(13f).toInt())
                     .let { f -> if (f.family == "JetBrains Mono") f else Font("Consolas", Font.PLAIN, JBUI.scaleFontSize(13f).toInt()) }
                 foreground = TEXT_PRIMARY
                 caretColor = ACCENT
-                preferredSize = Dimension(JBUI.scale(380), JBUI.scale(36))
+                rows = 3
+                columns = 40
+                lineWrap = true
+                wrapStyleWord = true
                 border = JBUI.Borders.empty(8, 12)
                 isOpaque = false
             }
@@ -109,7 +127,7 @@ object PromptPopup {
         }
     }
 
-    private fun createStyledPanel(textField: JBTextField): JPanel {
+    private fun createStyledPanel(textArea: JTextArea, selectionContext: SelectionContext?): JPanel {
         return object : JPanel() {
             init {
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
@@ -133,40 +151,40 @@ object PromptPopup {
                 super.paintComponent(g)
             }
         }.apply {
-            // Header with icon
+            // Header
             val headerPanel = JPanel().apply {
                 layout = BoxLayout(this, BoxLayout.X_AXIS)
                 isOpaque = false
                 border = JBUI.Borders.empty(0, 0, 10, 0)
                 
-                // Claude icon/text indicator
-                add(JLabel("⚡").apply {
-                    font = Font("Segoe UI Emoji", Font.PLAIN, JBUI.scaleFontSize(14f).toInt())
-                })
-                add(Box.createHorizontalStrut(6))
                 add(JLabel(MyBundle.message("popup.title")).apply {
                     font = Font("Segoe UI", Font.BOLD, JBUI.scaleFontSize(13f).toInt())
                         .let { f -> if (f.family == "Segoe UI") f else UIManager.getFont("Label.font").deriveFont(Font.BOLD, JBUI.scaleFontSize(13f).toFloat()) }
                     foreground = TEXT_PRIMARY
                 })
                 add(Box.createHorizontalGlue())
-                
-                // Hint text on the right
-                add(JLabel("Enter ↵").apply {
-                    font = Font("Segoe UI", Font.PLAIN, JBUI.scaleFontSize(11f).toInt())
-                        .let { f -> if (f.family == "Segoe UI") f else UIManager.getFont("Label.font").deriveFont(Font.PLAIN, JBUI.scaleFontSize(11f).toFloat()) }
-                    foreground = TEXT_HINT
-                })
             }
             headerPanel.alignmentX = Component.LEFT_ALIGNMENT
             add(headerPanel)
             
-            // Text field
-            textField.alignmentX = Component.LEFT_ALIGNMENT
-            add(textField)
+            // Selection context display (if any)
+            if (selectionContext != null) {
+                add(createSelectionContextPanel(selectionContext))
+                add(Box.createVerticalStrut(JBUI.scale(8)))
+            }
+            
+            // Text area in scroll pane
+            val scrollPane = JBScrollPane(textArea).apply {
+                alignmentX = Component.LEFT_ALIGNMENT
+                border = JBUI.Borders.empty()
+                isOpaque = false
+                viewport.isOpaque = false
+                preferredSize = Dimension(JBUI.scale(380), JBUI.scale(80))
+            }
+            add(scrollPane)
             
             // Bottom hint
-            val hintLabel = JLabel("Describe what you want Claude to do").apply {
+            val hintLabel = JLabel("Describe what you want Claude to do (Ctrl+Enter to submit)").apply {
                 font = Font("Segoe UI", Font.ITALIC, JBUI.scaleFontSize(11f).toInt())
                     .let { f -> if (f.family == "Segoe UI") f else UIManager.getFont("Label.font").deriveFont(Font.ITALIC, JBUI.scaleFontSize(11f).toFloat()) }
                 foreground = TEXT_HINT
@@ -177,36 +195,102 @@ object PromptPopup {
         }
     }
 
+    private fun createSelectionContextPanel(selectionContext: SelectionContext): JPanel {
+        return object : JPanel() {
+            init {
+                layout = BoxLayout(this, BoxLayout.Y_AXIS)
+                isOpaque = false
+                border = JBUI.Borders.empty(0, 0, 4, 0)
+                alignmentX = Component.LEFT_ALIGNMENT
+            }
+            
+            override fun paintComponent(g: Graphics) {
+                val g2 = g.create() as Graphics2D
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g2.color = SELECTION_BG
+                g2.fill(RoundRectangle2D.Float(0f, 0f, width.toFloat(), height.toFloat(), 8f, 8f))
+                g2.dispose()
+                super.paintComponent(g)
+            }
+        }.apply {
+            // Line range label
+            val rangeText = if (selectionContext.startLine == selectionContext.endLine) {
+                "Line ${selectionContext.startLine}"
+            } else {
+                "Lines ${selectionContext.startLine}-${selectionContext.endLine}"
+            }
+            
+            val rangeLabel = JLabel(rangeText).apply {
+                font = Font("JetBrains Mono", Font.BOLD, JBUI.scaleFontSize(11f).toInt())
+                    .let { f -> if (f.family == "JetBrains Mono") f else Font("Consolas", Font.BOLD, JBUI.scaleFontSize(11f).toInt()) }
+                foreground = ACCENT
+                border = JBUI.Borders.empty(6, 10, 2, 10)
+                alignmentX = Component.LEFT_ALIGNMENT
+            }
+            add(rangeLabel)
+            
+            // Preview of selected text (truncated if too long)
+            val previewText = selectionContext.selectedText
+                .let { text ->
+                    // Normalize whitespace and truncate
+                    val normalized = text.replace(Regex("\\s+"), " ").trim()
+                    if (normalized.length > 80) {
+                        normalized.take(77) + "..."
+                    } else {
+                        normalized
+                    }
+                }
+            
+            if (previewText.isNotEmpty()) {
+                val previewLabel = JLabel(previewText).apply {
+                    font = Font("JetBrains Mono", Font.PLAIN, JBUI.scaleFontSize(10f).toInt())
+                        .let { f -> if (f.family == "JetBrains Mono") f else Font("Consolas", Font.PLAIN, JBUI.scaleFontSize(10f).toInt()) }
+                    foreground = TEXT_CODE
+                    border = JBUI.Borders.empty(0, 10, 6, 10)
+                    alignmentX = Component.LEFT_ALIGNMENT
+                }
+                add(previewLabel)
+            }
+        }
+    }
+
     private fun setupKeyListeners(
-        textField: JBTextField,
+        textArea: JTextArea,
         popup: JBPopup,
         onSubmit: (String) -> Unit
     ) {
-        // Use ActionListener for Enter key - this is the standard Swing way
-        // and works reliably in IntelliJ popups where KeyListener may not receive Enter events
-        textField.addActionListener(ActionListener {
-            val text = textField.text.trim()
-            if (text.isNotEmpty()) {
-                popup.closeOk(null)
-                onSubmit(text)
-            }
-        })
-        
-        // Keep KeyListener only for Escape handling
-        textField.addKeyListener(object : KeyAdapter() {
+        textArea.addKeyListener(object : KeyAdapter() {
             override fun keyPressed(e: KeyEvent) {
-                if (e.keyCode == KeyEvent.VK_ESCAPE) {
-                    popup.cancel()
+                when {
+                    // Ctrl+Enter to submit
+                    e.keyCode == KeyEvent.VK_ENTER && e.isControlDown -> {
+                        val text = textArea.text.trim()
+                        if (text.isNotEmpty()) {
+                            popup.closeOk(null)
+                            onSubmit(text)
+                        }
+                        e.consume()
+                    }
+                    // Shift+Enter to add newline explicitly
+                    e.keyCode == KeyEvent.VK_ENTER && e.isShiftDown -> {
+                        textArea.insert("\n", textArea.caretPosition)
+                        e.consume()
+                    }
+                    // Escape to cancel
+                    e.keyCode == KeyEvent.VK_ESCAPE -> {
+                        popup.cancel()
+                        e.consume()
+                    }
                 }
             }
         })
     }
 
-    private fun showPopupAtRightEdge(popup: JBPopup, editor: Editor) {
+    private fun showPopupAtLeftEdge(popup: JBPopup, editor: Editor) {
         val editorComponent = editor.component
         val scrollPane = editor.scrollingModel.visibleArea
         
-        // Calculate position at right edge of the editor
+        // Calculate position at left edge of the editor
         val editorBounds = editorComponent.bounds
         val editorLocationOnScreen = editorComponent.locationOnScreen
         
@@ -215,12 +299,11 @@ object PromptPopup {
         val caretPoint = editor.visualPositionToXY(caretVisualPosition)
         
         // Position popup:
-        // - X: Right edge of visible area minus popup width (with some padding)
+        // - X: Left edge of visible area with some padding
         // - Y: At caret line level, adjusted for scroll
-        val popupWidth = JBUI.scale(420)  // Approximate popup width
-        val popupHeight = JBUI.scale(120) // Approximate popup height
+        val popupHeight = JBUI.scale(160) // Approximate popup height
         
-        val rightEdgeX = editorLocationOnScreen.x + scrollPane.x + scrollPane.width - popupWidth - JBUI.scale(20)
+        val leftEdgeX = editorLocationOnScreen.x + scrollPane.x + JBUI.scale(20)
         
         // Vertical position: caret line, but ensure it's visible
         val caretScreenY = editorLocationOnScreen.y + caretPoint.y - editor.scrollingModel.verticalScrollOffset
@@ -230,7 +313,7 @@ object PromptPopup {
         )
         
         // Show at calculated position
-        val point = Point(rightEdgeX, adjustedY)
+        val point = Point(leftEdgeX, adjustedY)
         popup.setLocation(point)
         popup.showInFocusCenter()
         

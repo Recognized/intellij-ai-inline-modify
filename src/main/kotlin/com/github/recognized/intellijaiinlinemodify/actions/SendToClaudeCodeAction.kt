@@ -50,8 +50,19 @@ class SendToClaudeCodeAction : AnAction() {
         // Get selection range or caret position
         val startOffset = if (hasSelection) selectionModel.selectionStart else editor.caretModel.offset
         val endOffset = if (hasSelection) selectionModel.selectionEnd else editor.caretModel.offset
+        
+        // Build selection context for display in popup
+        val selectionContext = if (hasSelection) {
+            val document = editor.document
+            val startLine = document.getLineNumber(startOffset) + 1 // 1-based for display
+            val endLine = document.getLineNumber(endOffset) + 1
+            val selectedText = selectionModel.selectedText ?: ""
+            PromptPopup.SelectionContext(startLine, endLine, selectedText)
+        } else {
+            null
+        }
 
-        PromptPopup.show(editor) { userPrompt ->
+        PromptPopup.show(editor, selectionContext) { userPrompt ->
             // Launch coroutine for async submission - don't block the EDT
             scope.launch {
                 submitToClaudeCodeAsync(project, editor, virtualFile, userPrompt, startOffset, endOffset)
