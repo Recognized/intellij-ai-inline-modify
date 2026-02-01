@@ -175,17 +175,28 @@ tmux send-keys -t claude-code C-c
 ```
 
 ### Completion Detection
-We detect Claude Code is idle by **pattern matching** the terminal output:
-- Poll `tmux capture-pane` output at regular intervals
-- Look for the idle prompt pattern (e.g., `>` at start of line)
-- When pattern matches, current request is complete → process next in queue
+We detect Claude Code completion using **Claude Code hooks**:
+- Plugin sets up hooks in `.claude/settings.local.json` when first creating a session
+- `Stop` hook fires when Claude finishes responding - writes timestamp to `.claude/signals/stop`
+- Plugin polls the signal file for changes
+- When signal file is updated after request was sent, completion is detected
 
-### Stall Detection
-When Claude needs user input, we detect and show in UI:
-- Poll terminal output for stall patterns (questions, permission prompts, Y/n, numbered options)
-- Update indicator to "Stalled" state with message to check terminal
-- User goes to tmux session and resolves the stall manually
-- Continue polling - when resolved, detect completion or next stall
+This approach is more reliable than terminal pattern matching because:
+- Hooks are officially supported by Claude Code
+- No need to parse complex terminal output with spinners
+- Works regardless of terminal configuration or Claude's output format
+
+### Hook Setup
+The plugin automatically creates:
+- `.claude/settings.local.json` - Hook configuration
+- `.claude/hooks/notify-start.sh` - Called when user submits prompt
+- `.claude/hooks/notify-stop.sh` - Called when Claude finishes
+- `.claude/signals/` - Directory for signal files
+
+### Stall Detection (TODO)
+When Claude needs user input:
+- User manually resolves in terminal
+- When Claude finishes, Stop hook fires and plugin detects completion
 
 ## Files to Create/Modify
 
@@ -233,13 +244,12 @@ When Claude needs user input, we detect and show in UI:
 ## TODOs (Figure Out Later)
 
 ```kotlin
-// TODO: Determine the exact regex pattern that detects Claude Code is idle (completed)
-fun isClaudeIdle(terminalOutput: String): Boolean {
-    TODO("Figure out idle detection pattern from actual Claude Code output")
-}
+// DONE: Idle detection now uses Claude Code hooks instead of terminal parsing
+// The Stop hook writes to .claude/signals/stop when Claude finishes
 
 // TODO: Determine patterns that indicate Claude is stalled (waiting for user input)
 // This includes: questions, permission prompts, Y/n prompts, numbered options, etc.
+// For now, users must check terminal manually when processing takes too long
 fun isClaudeStalled(terminalOutput: String): Boolean {
     TODO("Figure out stall detection patterns from actual Claude Code output")
 }

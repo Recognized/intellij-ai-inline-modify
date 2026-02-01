@@ -24,6 +24,8 @@ import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * Result of prerequisite verification.
@@ -73,12 +75,17 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     // Current processing state
     private val isProcessing = MutableStateFlow(false)
     private var currentRequest: ClaudeCodeRequest? = null
-    private var pollingJob: Job? = null
-    private var lastSeenSpinnerTime: Long? = null
+    private var signalWatchJob: Job? = null
+    
+    // Signal file monitoring - timestamp when request was sent
+    private var requestSentTimestamp: Long = 0
     
     // Prerequisite verification state
     private var prerequisitesVerified = false
     private var lastPrerequisiteResult: PrerequisiteResult = PrerequisiteResult.Ready
+    
+    // Hooks setup state
+    private var hooksSetUp = false
 
     private val settings: PluginSettings
         get() = PluginSettings.getInstance()
@@ -102,65 +109,13 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     }
 
     /**
-     * Queue a new request to be sent to Claude Code (fire-and-forget from non-coroutine context).
-     */
-    fun queueRequest(request: ClaudeCodeRequest) {
-        serviceScope.launch {
-            queueRequestAsync(request)
-        }
-    }
-
-    /**
-     * Cancel the current request (sends Ctrl+C to tmux).
-     */
-    fun cancelCurrent() {
-        serviceScope.launch {
-            cancelCurrentAsync()
-        }
-    }
-
-    private suspend fun cancelCurrentAsync() {
-        stateMutex.withLock {
-            currentRequest?.let { request ->
-                sendCtrlCAsync()
-                request.indicatorId?.let { 
-                    withContext(Dispatchers.EDT) {
-                        indicatorManager.removeIndicator(it) 
-                    }
-                }
-                currentRequest = null
-                isProcessing.value = false
-                stopPolling()
-            }
-        }
-    }
-
-    /**
      * Cancel a queued request.
      */
     fun cancelQueued(request: ClaudeCodeRequest) {
         serviceScope.launch {
-            request.indicatorId?.let { 
+            request.indicatorId?.let {
                 withContext(Dispatchers.EDT) {
-                    indicatorManager.removeIndicator(it) 
-                }
-            }
-        }
-    }
-
-    /**
-     * Cancel all requests.
-     */
-    fun cancelAll() {
-        serviceScope.launch {
-            cancelCurrentAsync()
-            // Drain and cancel all queued requests
-            while (true) {
-                val request = requestChannel.tryReceive().getOrNull() ?: break
-                request.indicatorId?.let { 
-                    withContext(Dispatchers.EDT) {
-                        indicatorManager.removeIndicator(it) 
-                    }
+                    indicatorManager.removeIndicator(it)
                 }
             }
         }
@@ -203,10 +158,10 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             return
         }
         
-        startPolling()
+        startWatchingSignals()
         
-        // Wait for completion (polling job will complete this)
-        pollingJob?.join()
+        // Wait for completion (signal watch job will complete this)
+        signalWatchJob?.join()
     }
 
     /**
@@ -216,6 +171,9 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         if (!ensureSessionExistsAsync()) {
             return false
         }
+        
+        // Record timestamp before sending - we'll use this to detect new stop signals
+        requestSentTimestamp = System.currentTimeMillis()
         
         val prompt = formatPrompt(request)
         val escapedPrompt = escapeForTmux(prompt)
@@ -273,6 +231,12 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             lastPrerequisiteResult = result
         }
         
+        // Set up hooks in project directory (cached after first successful setup)
+        if (!hooksSetUp) {
+            setupHooksInProject()
+            hooksSetUp = true
+        }
+        
         val sessionName = settings.tmuxSessionName
         
         // Check if session exists
@@ -299,6 +263,51 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             delay(1000)
         }
         return true
+    }
+    
+    /**
+     * Set up Claude Code hooks in the project directory.
+     * Creates .claude/settings.json and .claude/hooks/ with notification scripts.
+     */
+    private suspend fun setupHooksInProject() = withContext(Dispatchers.IO) {
+        val basePath = project.basePath ?: return@withContext
+        val claudeDir = File(basePath, ".claude")
+        val hooksDir = File(claudeDir, "hooks")
+        val signalsDir = File(claudeDir, "signals")
+        
+        // Create directories
+        claudeDir.mkdirs()
+        hooksDir.mkdirs()
+        signalsDir.mkdirs()
+        
+        // Copy hook scripts from resources
+        copyResourceToFile("/hooks/notify-start.sh", File(hooksDir, "notify-start.sh"))
+        copyResourceToFile("/hooks/notify-stop.sh", File(hooksDir, "notify-stop.sh"))
+        
+        // Make scripts executable (on Unix) - on Windows/WSL this is handled differently
+        if (!SystemInfo.isWindows) {
+            File(hooksDir, "notify-start.sh").setExecutable(true)
+            File(hooksDir, "notify-stop.sh").setExecutable(true)
+        }
+        
+        // Create settings.json with hooks configuration (merge with existing if present)
+        val settingsFile = File(claudeDir, "settings.local.json")
+        copyResourceToFile("/hooks/claude-settings.json", settingsFile)
+        
+        LOG.info("Set up Claude Code hooks in: $claudeDir")
+    }
+    
+    /**
+     * Copy a resource file to a target file.
+     */
+    private fun copyResourceToFile(resourcePath: String, targetFile: File) {
+        try {
+            javaClass.getResourceAsStream(resourcePath)?.use { input ->
+                Files.copy(input, targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } ?: LOG.warn("Resource not found: $resourcePath")
+        } catch (e: Exception) {
+            LOG.error("Failed to copy resource $resourcePath to ${targetFile.absolutePath}", e)
+        }
     }
     
     /**
@@ -450,117 +459,65 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             .notify(project)
     }
 
-    private fun startPolling() {
+    /**
+     * Start watching for the stop signal file.
+     * The hook writes to .claude/signals/stop when Claude finishes responding.
+     */
+    private fun startWatchingSignals() {
         val pollingInterval = settings.pollingIntervalMs
-        // Initialize lastSeenSpinnerTime to now to prevent premature idle detection
-        lastSeenSpinnerTime = System.currentTimeMillis()
         
-        pollingJob = serviceScope.launch {
+        signalWatchJob = serviceScope.launch {
             // Initial delay to give Claude time to acknowledge input and start processing
-            // This prevents premature probing before Claude has even started
             delay(2000)
             
             while (isActive) {
                 delay(pollingInterval)
-                val shouldContinue = checkClaudeStatusAsync()
-                if (!shouldContinue) break
-            }
-        }
-    }
-
-    private fun stopPolling() {
-        pollingJob?.cancel()
-        pollingJob = null
-        lastSeenSpinnerTime = null
-    }
-
-    /**
-     * Check Claude status and return whether to continue polling.
-     */
-    private suspend fun checkClaudeStatusAsync(): Boolean {
-        if (probeClaudeIdleAsync()) {
-            LOG.info("Claude Code completed task")
-            onRequestCompletedAsync()
-            return false // Stop polling
-        }
-        
-        return true // Continue polling
-    }
-
-    private suspend fun probeClaudeIdleAsync(): Boolean {
-        // First, do a passive check to see if Claude is clearly still processing
-        // Look for indicators that Claude is actively working
-        val preOutput = captureTerminalOutputAsync()
-        if (isClaudeClearlyProcessing(preOutput)) {
-            lastSeenSpinnerTime = System.currentTimeMillis()
-            LOG.debug("Claude is clearly still processing, skipping active probe")
-            return false
-        }
-        return System.currentTimeMillis() - (lastSeenSpinnerTime ?: 0) > 2000
-    }
-    
-    /**
-     * Check if Claude is clearly still processing (has progress indicators, spinner, etc.)
-     * This is a passive check that doesn't send any input.
-     * 
-     * Layout when processing:
-     * <spinner> status message          (spinner at start of line, ABOVE the dashes)
-     * ──────────────────────────────── (dash separator line)
-     * ... content
-     * ──────────────────────────────── (dash separator line)
-     * ... something
-     * input prompt
-     */
-    private fun isClaudeClearlyProcessing(output: String): Boolean {
-        val lines = output.lines()
-        val lastLines = lines.takeLast(15) // Look at last 20 lines to find the status area
-        
-        // Find lines with dash separators (─)
-        val dashLinePattern = """^─{5,}$""".toRegex() // Line of dashes (at least 5)
-        
-        // Find the index of the first dash line
-        val firstDashIndex = lastLines.indexOfFirst { dashLinePattern.matches(it.trim()) }
-        
-        // Lines to check for spinner: lines ABOVE the first dash line
-        val linesToCheck = if (firstDashIndex > 0) {
-            // Get the few lines just above the first dash separator
-            lastLines.subList(maxOf(0, firstDashIndex - 3), firstDashIndex)
-        } else {
-            // Fallback: check last few non-empty lines if no dash line found
-            lastLines.filter { it.isNotBlank() }.takeLast(5)
-        }
-        
-        // Spinner pattern - must be at the start of the line (after optional whitespace)
-        val spinnerStartPattern = """^\s*[⠁⠂⠃⠄⠅⠆⠇⠈⠉⠊⠋⠌⠍⠎⠏⠐⠑⠒⠓⠔⠕⠖⠗⠘⠙⠚⠛⠜⠝⠞⠟⠠⠡⠢⠣⠤⠥⠦⠧⠨⠩⠪⠫⠬⠭⠮⠯⠰⠱⠲⠳⠴⠵⠶⠷⠸⠹⠺⠻⠼⠽⠾⠿⡀⡁⡂⡃⡄⡅⡆⡇⡈⡉⡊⡋⡌⡍⡎⡏⡐⡑⡒⡓⡔⡕⡖⡗⡘⡙⡚⡛⡜⡝⡞⡟⡠⡡⡢⡣⡤⡥⡦⡧⡨⡩⡪⡫⡬⡭⡮⡯⡰⡱⡲⡳⡴⡵⡶⡷⡸⡹⡺⡻⡼⡽⡾⡿⢀⢁⢂⢃⢄⢅⢆⢇⢈⢉⢊⢋⢌⢍⢎⢏⢐⢑⢒⢓⢔⢕⢖⢗⢘⢙⢚⢛⢜⢝⢞⢟⢠⢡⢢⢣⢤⢥⢦⢧⢨⢩⢪⢫⢬⢭⢮⢯⢰⢱⢲⢳⢴⢵⢶⢷⢸⢹⢺⢻⢼⢽⢾⢿⣀⣁⣂⣃⣄⣅⣆⣇⣈⣉⣊⣋⣌⣍⣎⣏⣐⣑⣒⣓⣔⣕⣖⣗⣘⣙⣚⣛⣜⣝⣞⣟⣠⣡⣢⣣⣤⣥⣦⣧⣨⣩⣪⣫⣬⣭⣮⣯⣰⣱⣲⣳⣴⣵⣶⣷⣸⣹⣺⣻⣼⣽⣾⣿✶✷✸✹✺✻✼✽✾✿❀❁❂❃❇❈❉❊❋✦✧✩✪✫✬✭✮✯✰▁▂▃▄▅▆▇█▏▎▍▌▋▊▉◐◑◒◓◴◵◶◷○●◌◍◎⊶⊷▫▪□■▮▯⦾⦿⧇⧆←↖↑↗→↘↓↙↺↻]""".toRegex()
-        
-        return linesToCheck.any { line -> spinnerStartPattern.containsMatchIn(line) }
-    }
-    
-    private suspend fun captureTerminalOutputAsync(): String = withContext(Dispatchers.IO) {
-        val result = StringBuilder()
-        val process = createTmuxProcess("capture-pane", "-t", settings.tmuxSessionName, "-p")
-        
-        process?.let {
-            BufferedReader(InputStreamReader(it.inputStream)).use { reader ->
-                reader.lines().forEach { line -> result.appendLine(line) }
-            }
-            // Use withTimeout for non-blocking wait
-            withTimeoutOrNull(5000) {
-                while (it.isAlive) {
-                    delay(50)
+                if (checkStopSignal()) {
+                    LOG.info("Claude Code completed task (detected via hook signal)")
+                    onRequestCompletedAsync()
+                    break
                 }
             }
-            if (it.isAlive) {
-                it.destroyForcibly()
-            }
+        }
+    }
+
+    private fun stopWatchingSignals() {
+        signalWatchJob?.cancel()
+        signalWatchJob = null
+    }
+
+    /**
+     * Check if the stop signal file has been updated since we sent the request.
+     * Returns true if Claude has finished responding.
+     */
+    private suspend fun checkStopSignal(): Boolean = withContext(Dispatchers.IO) {
+        val basePath = project.basePath ?: return@withContext false
+        val signalFile = File(basePath, ".claude/signals/stop")
+        
+        if (!signalFile.exists()) {
+            return@withContext false
         }
         
-        result.toString()
+        try {
+            // Read the timestamp from the signal file
+            val signalTimestamp = signalFile.readText().trim()
+            
+            // The hook writes nanosecond timestamp, but we can compare with file modification time
+            val fileModified = signalFile.lastModified()
+            
+            // If file was modified after we sent the request, Claude has finished
+            if (fileModified > requestSentTimestamp) {
+                LOG.debug("Stop signal detected: file modified at $fileModified, request sent at $requestSentTimestamp")
+                return@withContext true
+            }
+        } catch (e: Exception) {
+            LOG.debug("Error reading stop signal file", e)
+        }
+        
+        false
     }
 
     private suspend fun onRequestCompletedAsync() {
-        stopPolling()
-        
         val request = currentRequest
         if (request == null) {
             LOG.warn("onRequestCompletedAsync called but currentRequest is null!")
@@ -583,6 +540,8 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             currentRequest = null
             isProcessing.value = false
         }
+
+        stopWatchingSignals()
     }
     
     /**

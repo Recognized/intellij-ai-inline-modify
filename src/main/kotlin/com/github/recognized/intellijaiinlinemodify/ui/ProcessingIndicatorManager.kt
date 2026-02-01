@@ -182,6 +182,7 @@ class ProcessingIndicator(
             val renderer = PromptInlayRenderer(prompt, currentState)
             
             // Add as an after-line-end inlay (shows after the line content)
+            inlay?.dispose()
             inlay = editor.inlayModel.addAfterLineEndElement(
                 lineEndOffset,
                 true, // relatesToPrecedingText
