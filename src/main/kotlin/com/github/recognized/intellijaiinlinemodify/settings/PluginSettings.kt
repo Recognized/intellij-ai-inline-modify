@@ -18,7 +18,6 @@ class PluginSettings : PersistentStateComponent<PluginSettings.State> {
 
     data class State(
         var tmuxSessionName: String = DEFAULT_SESSION_NAME,
-        var idleDetectionPattern: String = DEFAULT_IDLE_PATTERN,
         var pollingIntervalMs: Long = DEFAULT_POLLING_INTERVAL,
         var enableNotifications: Boolean = true
     )
@@ -35,10 +34,6 @@ class PluginSettings : PersistentStateComponent<PluginSettings.State> {
         get() = state.tmuxSessionName
         set(value) { state.tmuxSessionName = value }
 
-    var idleDetectionPattern: String
-        get() = state.idleDetectionPattern
-        set(value) { state.idleDetectionPattern = value }
-
     var pollingIntervalMs: Long
         get() = state.pollingIntervalMs
         set(value) { state.pollingIntervalMs = value }
@@ -49,7 +44,6 @@ class PluginSettings : PersistentStateComponent<PluginSettings.State> {
 
     companion object {
         const val DEFAULT_SESSION_NAME = "claude-code"
-        const val DEFAULT_IDLE_PATTERN = "^>"  // Claude shows > when ready
         const val DEFAULT_POLLING_INTERVAL = 1000L  // 1 second
 
         fun getInstance(): PluginSettings {

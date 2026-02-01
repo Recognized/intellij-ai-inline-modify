@@ -411,25 +411,99 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
      * Check Claude status and return whether to continue polling.
      */
     private suspend fun checkClaudeStatusAsync(): Boolean {
+        // First, do a quick passive check of the terminal output
         val output = captureTerminalOutputAsync()
         
-        return when {
-            isClaudeIdle(output) -> {
-                LOG.info("Claude Code completed task")
-                onRequestCompletedAsync()
-                false // Stop polling
-            }
-            isClaudeStalled(output) -> {
-                LOG.info("Claude Code is stalled - needs user input")
-                currentRequest?.indicatorId?.let {
-                    withContext(Dispatchers.EDT) {
-                        indicatorManager.updateState(it, IndicatorState.STALLED)
-                    }
+        // Check for stall patterns first (Y/n prompts, etc.)
+        if (isClaudeStalled(output)) {
+            LOG.info("Claude Code is stalled - needs user input")
+            currentRequest?.indicatorId?.let {
+                withContext(Dispatchers.EDT) {
+                    indicatorManager.updateState(it, IndicatorState.STALLED)
                 }
-                true // Continue polling
             }
-            else -> true // Continue polling
+            return true // Continue polling
         }
+        
+        // Use active probe to check if Claude is idle (at input prompt)
+        if (probeClaudeIdleAsync()) {
+            LOG.info("Claude Code completed task")
+            onRequestCompletedAsync()
+            return false // Stop polling
+        }
+        
+        return true // Continue polling
+    }
+    
+    /**
+     * Actively probe if Claude is idle by sending '/' and checking for command menu.
+     * This is more reliable than passive pattern matching.
+     * 
+     * When Claude is at the input prompt, sending '/' shows a command menu like:
+     * ❯ /
+     * ────────────────────────────────────────────────────────
+     *   /add-dir                Add a new working directory
+     *   /agents                 Manage agent configurations
+     *   /clear                  Clear conversation history...
+     *   ...
+     */
+    private suspend fun probeClaudeIdleAsync(): Boolean {
+        val sessionName = settings.tmuxSessionName
+        
+        // Send '/' to trigger command menu
+        executeTmuxCommandAsync("send-keys", "-t", sessionName, "/")
+        
+        // Wait for UI to update
+        delay(150)
+        
+        // Capture the output
+        val output = captureTerminalOutputAsync()
+        
+        // Check if command menu appeared
+        val isIdle = isCommandMenuVisible(output)
+        
+        // Clean up: send Escape to close menu and clear the '/'
+        executeTmuxCommandAsync("send-keys", "-t", sessionName, "Escape")
+        
+        // Small delay to let the UI settle
+        delay(50)
+        
+        return isIdle
+    }
+    
+    /**
+     * Check if the Claude command menu is visible in the output.
+     * The menu shows commands like /add-dir, /agents, /clear, /config, etc.
+     */
+    private fun isCommandMenuVisible(output: String): Boolean {
+        // Look for known Claude commands in the output
+        val commandPatterns = listOf(
+            """/add-dir""",
+            """/agents""",
+            """/clear""",
+            """/compact""",
+            """/config""",
+            """/help""",
+            """/init""",
+            """/login""",
+            """/logout""",
+            """/mcp""",
+            """/memory""",
+            """/model""",
+            """/permissions""",
+            """/pr-comments""",
+            """/review""",
+            """/status""",
+            """/terminal-setup""",
+            """/vim"""
+        )
+        
+        val lastLines = output.lines().takeLast(25).joinToString("\n")
+        // If at least 3 commands are visible, we're likely looking at the menu
+        val matchCount = commandPatterns.count { pattern ->
+            lastLines.contains(pattern)
+        }
+        return matchCount >= 3
     }
 
     private suspend fun captureTerminalOutputAsync(): String = withContext(Dispatchers.IO) {
@@ -454,26 +528,24 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         result.toString()
     }
 
-    private fun isClaudeIdle(output: String): Boolean {
-        // Look for the idle prompt pattern (configurable)
-        // Default: Claude shows ">" at the start of line when ready
-        val pattern = settings.idleDetectionPattern.toRegex(RegexOption.MULTILINE)
-        val lastLines = output.lines().takeLast(10).joinToString("\n")
-        return pattern.containsMatchIn(lastLines)
-    }
-
     private fun isClaudeStalled(output: String): Boolean {
-        // Look for patterns indicating Claude needs user input
+        // Claude is stalled when it's asking questions DURING processing.
+        // This happens when Claude needs user confirmation for actions like:
+        // - File modifications (Y/n)
+        // - Permission requests
+        // - Numbered choice selections
+        
+        // Look for patterns indicating Claude needs user input during processing
         val stallPatterns = listOf(
             """(?i)\(Y/n\)""",           // Y/n prompts
             """(?i)\(y/N\)""",           // y/N prompts  
             """(?i)yes/no""",            // yes/no prompts
             """(?i)continue\?""",        // continue? prompts
             """(?i)proceed\?""",         // proceed? prompts
-            """\[\d+\]""",               // numbered options like [1], [2]
-            """(?i)permission""",        // permission related
-            """(?i)allow""",             // allow prompts
-            """(?i)approve"""            // approve prompts
+            """\[\d+\]\s""",             // numbered options like [1], [2] (with trailing space to avoid false positives)
+            """(?i)allow\s+this""",      // allow this action prompts
+            """(?i)approve""",           // approve prompts
+            """(?i)do you want to"""     // "do you want to..." questions
         )
         
         val lastLines = output.lines().takeLast(15).joinToString("\n")
