@@ -7,16 +7,27 @@ import com.github.recognized.intellijaiinlinemodify.ui.PromptPopup
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Main action that triggers the Claude Code integration.
  * User selects code → presses shortcut → prompt popup appears → submit sends to Claude Code.
+ * 
+ * Uses coroutines for all async operations to avoid blocking any threads.
  */
 class SendToClaudeCodeAction : AnAction() {
+
+    // Action-scoped coroutine scope for launching background tasks
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
@@ -41,11 +52,14 @@ class SendToClaudeCodeAction : AnAction() {
         val endOffset = if (hasSelection) selectionModel.selectionEnd else editor.caretModel.offset
 
         PromptPopup.show(editor) { userPrompt ->
-            submitToClaudeCode(project, editor, virtualFile, userPrompt, startOffset, endOffset)
+            // Launch coroutine for async submission - don't block the EDT
+            scope.launch {
+                submitToClaudeCodeAsync(project, editor, virtualFile, userPrompt, startOffset, endOffset)
+            }
         }
     }
 
-    private fun submitToClaudeCode(
+    private suspend fun submitToClaudeCodeAsync(
         project: Project,
         editor: Editor,
         virtualFile: VirtualFile,
@@ -66,12 +80,14 @@ class SendToClaudeCodeAction : AnAction() {
             editor = editor
         )
 
-        // Add visual indicator
-        val indicatorId = indicatorManager.addIndicator(editor, startOffset, endOffset)
+        // Add visual indicator (must run on EDT since it modifies editor markup)
+        val indicatorId = withContext(Dispatchers.EDT) {
+            indicatorManager.addIndicator(editor, startOffset, endOffset)
+        }
         request.indicatorId = indicatorId
 
-        // Queue request
-        tmuxService.queueRequest(request)
+        // Queue request asynchronously
+        tmuxService.queueRequestAsync(request)
     }
 }
 

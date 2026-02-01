@@ -35,7 +35,7 @@
             text="Send to Claude Code"
             description="Send selected code and prompt to Claude Code via tmux">
             <add-to-group group-id="EditorPopupMenu" anchor="last"/>
-            <keyboard-shortcut keymap="$default" first-keystroke="ctrl shift ENTER"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="ctrl shift Q"/>
         </action>
     </actions>
 </idea-plugin>

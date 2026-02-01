@@ -4,36 +4,45 @@ import com.github.recognized.intellijaiinlinemodify.settings.PluginSettings
 import com.github.recognized.intellijaiinlinemodify.ui.IndicatorState
 import com.github.recognized.intellijaiinlinemodify.ui.ProcessingIndicatorManager
 import com.intellij.openapi.Disposable
-import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.EDT
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.SystemInfo
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledExecutorService
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 private val LOG = logger<TmuxClaudeCodeService>()
 
 /**
  * Service for managing communication with Claude Code via tmux.
  * Handles session management, request queuing, and completion/stall detection.
+ * 
+ * Uses Kotlin coroutines for all async operations to avoid blocking threads.
  */
 @Service(Service.Level.PROJECT)
 class TmuxClaudeCodeService(private val project: Project) : Disposable {
 
-    private val requestQueue = ConcurrentLinkedQueue<ClaudeCodeRequest>()
-    private val isProcessing = AtomicBoolean(false)
-    private val executor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
-    private var pollingTask: ScheduledFuture<*>? = null
+    // Coroutine scope tied to this service's lifecycle
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    
+    // Channel for queueing requests (acts as an async queue)
+    private val requestChannel = Channel<ClaudeCodeRequest>(Channel.UNLIMITED)
+    
+    // Mutex for protecting shared state
+    private val stateMutex = Mutex()
+    
+    // Current processing state
+    private val isProcessing = MutableStateFlow(false)
     private var currentRequest: ClaudeCodeRequest? = null
+    private var pollingJob: Job? = null
 
     private val settings: PluginSettings
         get() = PluginSettings.getInstance()
@@ -41,26 +50,52 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     private val indicatorManager: ProcessingIndicatorManager
         get() = project.service()
 
+    init {
+        // Start the request processor coroutine
+        serviceScope.launch {
+            processRequestsFromChannel()
+        }
+    }
+
     /**
-     * Queue a new request to be sent to Claude Code.
+     * Queue a new request to be sent to Claude Code (async, non-blocking).
+     */
+    suspend fun queueRequestAsync(request: ClaudeCodeRequest) {
+        requestChannel.send(request)
+        LOG.info("Request queued: ${request.prompt.take(50)}...")
+    }
+
+    /**
+     * Queue a new request to be sent to Claude Code (fire-and-forget from non-coroutine context).
      */
     fun queueRequest(request: ClaudeCodeRequest) {
-        requestQueue.add(request)
-        LOG.info("Request queued: ${request.prompt.take(50)}...")
-        processNextRequest()
+        serviceScope.launch {
+            queueRequestAsync(request)
+        }
     }
 
     /**
      * Cancel the current request (sends Ctrl+C to tmux).
      */
     fun cancelCurrent() {
-        currentRequest?.let { request ->
-            sendCtrlC()
-            request.indicatorId?.let { indicatorManager.removeIndicator(it) }
-            currentRequest = null
-            isProcessing.set(false)
-            stopPolling()
-            processNextRequest()
+        serviceScope.launch {
+            cancelCurrentAsync()
+        }
+    }
+
+    private suspend fun cancelCurrentAsync() {
+        stateMutex.withLock {
+            currentRequest?.let { request ->
+                sendCtrlCAsync()
+                request.indicatorId?.let { 
+                    withContext(Dispatchers.EDT) {
+                        indicatorManager.removeIndicator(it) 
+                    }
+                }
+                currentRequest = null
+                isProcessing.value = false
+                stopPolling()
+            }
         }
     }
 
@@ -68,44 +103,68 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
      * Cancel a queued request.
      */
     fun cancelQueued(request: ClaudeCodeRequest) {
-        requestQueue.remove(request)
-        request.indicatorId?.let { indicatorManager.removeIndicator(it) }
+        serviceScope.launch {
+            request.indicatorId?.let { 
+                withContext(Dispatchers.EDT) {
+                    indicatorManager.removeIndicator(it) 
+                }
+            }
+        }
     }
 
     /**
      * Cancel all requests.
      */
     fun cancelAll() {
-        cancelCurrent()
-        requestQueue.forEach { request ->
-            request.indicatorId?.let { indicatorManager.removeIndicator(it) }
-        }
-        requestQueue.clear()
-    }
-
-    private fun processNextRequest() {
-        if (isProcessing.compareAndSet(false, true)) {
-            val request = requestQueue.poll()
-            if (request != null) {
-                currentRequest = request
+        serviceScope.launch {
+            cancelCurrentAsync()
+            // Drain and cancel all queued requests
+            while (true) {
+                val request = requestChannel.tryReceive().getOrNull() ?: break
                 request.indicatorId?.let { 
-                    indicatorManager.updateState(it, IndicatorState.PROCESSING) 
+                    withContext(Dispatchers.EDT) {
+                        indicatorManager.removeIndicator(it) 
+                    }
                 }
-                sendToClaudeCode(request)
-                startPolling()
-            } else {
-                isProcessing.set(false)
             }
         }
     }
 
-    private fun sendToClaudeCode(request: ClaudeCodeRequest) {
-        ensureSessionExists()
+    /**
+     * Continuously process requests from the channel.
+     */
+    private suspend fun processRequestsFromChannel() {
+        for (request in requestChannel) {
+            processRequest(request)
+        }
+    }
+
+    private suspend fun processRequest(request: ClaudeCodeRequest) {
+        stateMutex.withLock {
+            currentRequest = request
+            isProcessing.value = true
+        }
+        
+        request.indicatorId?.let { 
+            withContext(Dispatchers.EDT) {
+                indicatorManager.updateState(it, IndicatorState.PROCESSING) 
+            }
+        }
+        
+        sendToClaudeCodeAsync(request)
+        startPolling()
+        
+        // Wait for completion (polling job will complete this)
+        pollingJob?.join()
+    }
+
+    private suspend fun sendToClaudeCodeAsync(request: ClaudeCodeRequest) {
+        ensureSessionExistsAsync()
         
         val prompt = formatPrompt(request)
         val escapedPrompt = escapeForTmux(prompt)
         
-        executeTmuxCommand("send-keys", "-t", settings.tmuxSessionName, escapedPrompt, "Enter")
+        executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, escapedPrompt, "Enter")
         LOG.info("Sent prompt to Claude Code: ${request.prompt.take(50)}...")
     }
 
@@ -126,55 +185,62 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             .replace("`", "\\`")
     }
 
-    private fun ensureSessionExists() {
+    private suspend fun ensureSessionExistsAsync() {
         val sessionName = settings.tmuxSessionName
         
         // Check if session exists
-        val checkResult = executeTmuxCommand("has-session", "-t", sessionName)
+        val checkResult = executeTmuxCommandAsync("has-session", "-t", sessionName)
         if (checkResult != 0) {
             // Create new session with claude
             LOG.info("Creating new tmux session: $sessionName")
-            executeTmuxCommand("new-session", "-d", "-s", sessionName, "claude")
-            // Wait a bit for Claude to initialize
-            Thread.sleep(2000)
+            executeTmuxCommandAsync("new-session", "-d", "-s", sessionName, "claude")
+            // Wait a bit for Claude to initialize (non-blocking delay)
+            delay(2000)
         }
     }
 
     private fun startPolling() {
         val pollingInterval = settings.pollingIntervalMs
-        pollingTask = executor.scheduleAtFixedRate(
-            { checkClaudeStatus() },
-            pollingInterval,
-            pollingInterval,
-            TimeUnit.MILLISECONDS
-        )
-    }
-
-    private fun stopPolling() {
-        pollingTask?.cancel(false)
-        pollingTask = null
-    }
-
-    private fun checkClaudeStatus() {
-        val output = captureTerminalOutput()
-        
-        when {
-            isClaudeIdle(output) -> {
-                LOG.info("Claude Code completed task")
-                onRequestCompleted()
-            }
-            isClaudeStalled(output) -> {
-                LOG.info("Claude Code is stalled - needs user input")
-                currentRequest?.indicatorId?.let {
-                    ApplicationManager.getApplication().invokeLater {
-                        indicatorManager.updateState(it, IndicatorState.STALLED)
-                    }
-                }
+        pollingJob = serviceScope.launch {
+            while (isActive) {
+                delay(pollingInterval)
+                val shouldContinue = checkClaudeStatusAsync()
+                if (!shouldContinue) break
             }
         }
     }
 
-    private fun captureTerminalOutput(): String {
+    private fun stopPolling() {
+        pollingJob?.cancel()
+        pollingJob = null
+    }
+
+    /**
+     * Check Claude status and return whether to continue polling.
+     */
+    private suspend fun checkClaudeStatusAsync(): Boolean {
+        val output = captureTerminalOutputAsync()
+        
+        return when {
+            isClaudeIdle(output) -> {
+                LOG.info("Claude Code completed task")
+                onRequestCompletedAsync()
+                false // Stop polling
+            }
+            isClaudeStalled(output) -> {
+                LOG.info("Claude Code is stalled - needs user input")
+                currentRequest?.indicatorId?.let {
+                    withContext(Dispatchers.EDT) {
+                        indicatorManager.updateState(it, IndicatorState.STALLED)
+                    }
+                }
+                true // Continue polling
+            }
+            else -> true // Continue polling
+        }
+    }
+
+    private suspend fun captureTerminalOutputAsync(): String = withContext(Dispatchers.IO) {
         val result = StringBuilder()
         val process = createTmuxProcess("capture-pane", "-t", settings.tmuxSessionName, "-p")
         
@@ -182,10 +248,18 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
             BufferedReader(InputStreamReader(it.inputStream)).use { reader ->
                 reader.lines().forEach { line -> result.appendLine(line) }
             }
-            it.waitFor(5, TimeUnit.SECONDS)
+            // Use withTimeout for non-blocking wait
+            withTimeoutOrNull(5000) {
+                while (it.isAlive) {
+                    delay(50)
+                }
+            }
+            if (it.isAlive) {
+                it.destroyForcibly()
+            }
         }
         
-        return result.toString()
+        result.toString()
     }
 
     private fun isClaudeIdle(output: String): Boolean {
@@ -216,31 +290,45 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
         }
     }
 
-    private fun onRequestCompleted() {
+    private suspend fun onRequestCompletedAsync() {
         stopPolling()
         
         currentRequest?.let { request ->
             request.indicatorId?.let { 
-                ApplicationManager.getApplication().invokeLater {
+                withContext(Dispatchers.EDT) {
                     indicatorManager.removeIndicator(it)
                 }
             }
         }
         
-        currentRequest = null
-        isProcessing.set(false)
-        
-        // Process next request in queue
-        processNextRequest()
+        stateMutex.withLock {
+            currentRequest = null
+            isProcessing.value = false
+        }
     }
 
-    private fun sendCtrlC() {
-        executeTmuxCommand("send-keys", "-t", settings.tmuxSessionName, "C-c")
+    private suspend fun sendCtrlCAsync() {
+        executeTmuxCommandAsync("send-keys", "-t", settings.tmuxSessionName, "C-c")
     }
 
-    private fun executeTmuxCommand(vararg args: String): Int {
+    private suspend fun executeTmuxCommandAsync(vararg args: String): Int = withContext(Dispatchers.IO) {
         val process = createTmuxProcess(*args)
-        return process?.waitFor() ?: -1
+        if (process == null) {
+            -1
+        } else {
+            // Non-blocking wait for process completion
+            withTimeoutOrNull(30000) {
+                while (process.isAlive) {
+                    delay(50)
+                }
+            }
+            if (process.isAlive) {
+                process.destroyForcibly()
+                -1
+            } else {
+                process.exitValue()
+            }
+        }
     }
 
     private fun createTmuxProcess(vararg args: String): Process? {
@@ -267,15 +355,9 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
-        cancelAll()
-        executor.shutdown()
-        try {
-            if (!executor.awaitTermination(5, TimeUnit.SECONDS)) {
-                executor.shutdownNow()
-            }
-        } catch (e: InterruptedException) {
-            executor.shutdownNow()
-        }
+        // Cancel all coroutines and close the channel
+        requestChannel.close()
+        serviceScope.cancel()
     }
 }
 
