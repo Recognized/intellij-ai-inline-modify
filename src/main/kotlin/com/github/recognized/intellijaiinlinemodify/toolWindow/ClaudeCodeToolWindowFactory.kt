@@ -46,8 +46,7 @@ class ClaudeCodeToolWindowFactory : ToolWindowFactory, DumbAware {
         
         // Add toolbar actions
         val actionGroup = DefaultActionGroup()
-        actionGroup.add(ReconnectAction(terminalContent))
-        actionGroup.add(KillSessionAction(project, terminalContent))
+        actionGroup.add(RecreateSessionAction(project, terminalContent))
         
         toolWindow.setTitleActions(actionGroup.getChildren(null).toList())
     }
@@ -56,41 +55,28 @@ class ClaudeCodeToolWindowFactory : ToolWindowFactory, DumbAware {
 }
 
 /**
- * Action to reconnect to the tmux session.
+ * Action to recreate the tmux session (kill existing and start fresh with claude).
  */
-class ReconnectAction(private val terminalContent: ClaudeCodeTerminalContent) : AnAction(
-    "Reconnect",
-    "Reconnect to the Claude Code tmux session",
-    AllIcons.Actions.Refresh
-), DumbAware {
-    override fun actionPerformed(e: AnActionEvent) {
-        terminalContent.reconnect()
-    }
-}
-
-/**
- * Action to kill the tmux session.
- */
-class KillSessionAction(
+class RecreateSessionAction(
     private val project: Project,
     private val terminalContent: ClaudeCodeTerminalContent
 ) : AnAction(
-    "Kill Session",
-    "Kill the Claude Code tmux session",
-    AllIcons.Actions.Suspend
+    "Recreate Session",
+    "Kill existing session and start fresh with Claude Code",
+    AllIcons.Actions.Restart
 ), DumbAware {
     override fun actionPerformed(e: AnActionEvent) {
         val sessionName = PluginSettings.getInstance().tmuxSessionName
         
         val result = Messages.showYesNoDialog(
             project,
-            "Are you sure you want to kill the tmux session '$sessionName'?\nThis will terminate Claude Code.",
-            "Kill Session",
-            Messages.getWarningIcon()
+            "This will kill the existing tmux session '$sessionName' and start a fresh one with Claude Code.\n\nContinue?",
+            "Recreate Session",
+            Messages.getQuestionIcon()
         )
         
         if (result == Messages.YES) {
-            terminalContent.killSession()
+            terminalContent.recreateSession()
         }
     }
 }
@@ -117,54 +103,37 @@ class ClaudeCodeTerminalContent(private val project: Project) : com.intellij.ope
         }
     }
     
-    private suspend fun connectToTmuxSession() {
+    private suspend fun connectToTmuxSession(startClaude: Boolean = false) {
         val sessionName = PluginSettings.getInstance().tmuxSessionName
         
         try {
             // Create a PTY connector that attaches to the tmux session
             ttyConnector = withContext(Dispatchers.IO) {
-                TmuxPtyConnector(sessionName, project)
+                TmuxPtyConnector(sessionName, project, startClaude)
             }
             
             withContext(Dispatchers.Main) {
                 terminalWidget.start(ttyConnector)
             }
             
-            LOG.info("Connected to tmux session: $sessionName")
+            LOG.info("Connected to tmux session: $sessionName (startClaude=$startClaude)")
         } catch (e: Exception) {
             LOG.error("Failed to connect to tmux session: $sessionName", e)
         }
     }
     
     /**
-     * Reconnect to the tmux session.
+     * Recreate the tmux session: kill existing session and start fresh with claude.
      */
-    fun reconnect() {
-        scope.launch {
-            // Close existing connection (detaches, doesn't kill)
-            ttyConnector?.detach()
-            ttyConnector = null
-            
-            // Small delay before reconnecting
-            delay(500)
-            
-            // Reconnect
-            connectToTmuxSession()
-        }
-    }
-    
-    /**
-     * Kill the tmux session.
-     */
-    fun killSession() {
+    fun recreateSession() {
         scope.launch {
             val sessionName = PluginSettings.getInstance().tmuxSessionName
             
-            // First detach
+            // First detach from current connection
             ttyConnector?.detach()
             ttyConnector = null
             
-            // Then kill the session
+            // Kill the existing session
             withContext(Dispatchers.IO) {
                 try {
                     val command = if (SystemInfo.isWindows) {
@@ -180,9 +149,16 @@ class ClaudeCodeTerminalContent(private val project: Project) : com.intellij.ope
                     
                     LOG.info("Killed tmux session: $sessionName")
                 } catch (e: Exception) {
-                    LOG.error("Failed to kill tmux session: $sessionName", e)
+                    // Session might not exist, that's fine
+                    LOG.debug("Could not kill tmux session (may not exist): $sessionName", e)
                 }
             }
+            
+            // Small delay before creating new session
+            delay(500)
+            
+            // Create new session with claude
+            connectToTmuxSession(startClaude = true)
         }
     }
     
@@ -196,10 +172,15 @@ class ClaudeCodeTerminalContent(private val project: Project) : com.intellij.ope
 /**
  * TtyConnector implementation using PTY to connect to a tmux session.
  * Uses pty4j for proper pseudo-terminal support required by tmux.
+ * 
+ * @param sessionName The tmux session name to connect to
+ * @param project The current project
+ * @param startClaude If true, creates a new session with claude command. If false, just attaches to existing session.
  */
 class TmuxPtyConnector(
     private val sessionName: String,
-    private val project: Project
+    private val project: Project,
+    private val startClaude: Boolean = false
 ) : TtyConnector {
     
     private var ptyProcess: PtyProcess? = null
@@ -256,19 +237,21 @@ class TmuxPtyConnector(
             project.basePath ?: System.getProperty("user.home")
         }
         
-        // Use -A flag: attach if session exists, create if it doesn't
+        // Build tmux command based on whether we're starting fresh with claude or just attaching
+        val tmuxCmd = if (startClaude) {
+            // Create new session and run claude
+            "cd '$projectPath' && tmux new-session -s $sessionName claude"
+        } else {
+            // Attach if exists, create empty session if not (use -A flag)
+            "cd '$projectPath' && tmux new-session -A -s $sessionName"
+        }
+        
         val command = if (SystemInfo.isWindows) {
             // On Windows, use WSL with bash login shell
-            arrayOf(
-                "wsl", "--", "bash", "-lc",
-                "cd '$projectPath' && tmux new-session -A -s $sessionName"
-            )
+            arrayOf("wsl", "--", "bash", "-lc", tmuxCmd)
         } else {
             // On Unix, use native bash
-            arrayOf(
-                "/bin/bash", "-lc",
-                "cd '$projectPath' && tmux new-session -A -s $sessionName"
-            )
+            arrayOf("/bin/bash", "-lc", tmuxCmd)
         }
         
         return command to workingDir
