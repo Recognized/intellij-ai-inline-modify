@@ -51,11 +51,13 @@ class SendToClaudeCodeAction : AnAction() {
         val startOffset = if (hasSelection) selectionModel.selectionStart else editor.caretModel.offset
         val endOffset = if (hasSelection) selectionModel.selectionEnd else editor.caretModel.offset
         
+        // Get line numbers (1-based for display and sending to Claude)
+        val document = editor.document
+        val startLine = document.getLineNumber(startOffset) + 1
+        val endLine = document.getLineNumber(endOffset) + 1
+        
         // Build selection context for display in popup
         val selectionContext = if (hasSelection) {
-            val document = editor.document
-            val startLine = document.getLineNumber(startOffset) + 1 // 1-based for display
-            val endLine = document.getLineNumber(endOffset) + 1
             val selectedText = selectionModel.selectedText ?: ""
             PromptPopup.SelectionContext(startLine, endLine, selectedText)
         } else {
@@ -65,7 +67,7 @@ class SendToClaudeCodeAction : AnAction() {
         PromptPopup.show(editor, selectionContext) { userPrompt ->
             // Launch coroutine for async submission - don't block the EDT
             scope.launch {
-                submitToClaudeCodeAsync(project, editor, virtualFile, userPrompt, startOffset, endOffset)
+                submitToClaudeCodeAsync(project, editor, virtualFile, userPrompt, startOffset, endOffset, startLine, endLine)
             }
         }
     }
@@ -76,7 +78,9 @@ class SendToClaudeCodeAction : AnAction() {
         virtualFile: VirtualFile,
         userPrompt: String,
         startOffset: Int,
-        endOffset: Int
+        endOffset: Int,
+        startLine: Int,
+        endLine: Int
     ) {
         val filePath = virtualFile.path
         val indicatorManager = project.service<ProcessingIndicatorManager>()
@@ -88,6 +92,8 @@ class SendToClaudeCodeAction : AnAction() {
             filePath = filePath,
             startOffset = startOffset,
             endOffset = endOffset,
+            startLine = startLine,
+            endLine = endLine,
             editor = editor
         )
 

@@ -238,8 +238,14 @@ class TmuxClaudeCodeService(private val project: Project) : Disposable {
     }
 
     private fun formatPrompt(request: ClaudeCodeRequest): String {
+        val lineRange = if (request.startLine == request.endLine) {
+            "line ${request.startLine}"
+        } else {
+            "lines ${request.startLine}-${request.endLine}"
+        }
         return """
             |In file: ${request.filePath}
+            |Selected: $lineRange
             |
             |${request.prompt}
         """.trimMargin()
@@ -662,6 +668,8 @@ data class ClaudeCodeRequest(
     val filePath: String,
     val startOffset: Int,
     val endOffset: Int,
+    val startLine: Int,  // 1-based line number
+    val endLine: Int,    // 1-based line number
     val editor: Editor,
     var indicatorId: Long? = null
 )
