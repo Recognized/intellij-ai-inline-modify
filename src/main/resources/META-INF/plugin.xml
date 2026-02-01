@@ -37,7 +37,7 @@
             id="Claude Code"
             anchor="bottom"
             factoryClass="com.github.recognized.intellijaiinlinemodify.toolWindow.ClaudeCodeToolWindowFactory"
-            icon="AllIcons.Actions.Execute"
+            icon="AllIcons.Nodes.Console"
             secondary="false"/>
     </extensions>
 

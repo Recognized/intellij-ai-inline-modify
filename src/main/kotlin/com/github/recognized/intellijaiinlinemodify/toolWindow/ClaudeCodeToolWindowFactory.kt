@@ -1,9 +1,14 @@
 package com.github.recognized.intellijaiinlinemodify.toolWindow
 
 import com.github.recognized.intellijaiinlinemodify.settings.PluginSettings
+import com.intellij.icons.AllIcons
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.DefaultActionGroup
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ToolWindowFactory
@@ -12,8 +17,9 @@ import com.intellij.terminal.JBTerminalWidget
 import com.intellij.ui.content.ContentFactory
 import com.jediterm.core.util.TermSize
 import com.jediterm.terminal.TtyConnector
+import com.pty4j.PtyProcess
+import com.pty4j.PtyProcessBuilder
 import kotlinx.coroutines.*
-import java.awt.Dimension
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -37,9 +43,56 @@ class ClaudeCodeToolWindowFactory : ToolWindowFactory, DumbAware {
         )
         content.setDisposer(terminalContent)
         toolWindow.contentManager.addContent(content)
+        
+        // Add toolbar actions
+        val actionGroup = DefaultActionGroup()
+        actionGroup.add(ReconnectAction(terminalContent))
+        actionGroup.add(KillSessionAction(project, terminalContent))
+        
+        toolWindow.setTitleActions(actionGroup.getChildren(null).toList())
     }
 
     override fun shouldBeAvailable(project: Project): Boolean = true
+}
+
+/**
+ * Action to reconnect to the tmux session.
+ */
+class ReconnectAction(private val terminalContent: ClaudeCodeTerminalContent) : AnAction(
+    "Reconnect",
+    "Reconnect to the Claude Code tmux session",
+    AllIcons.Actions.Refresh
+), DumbAware {
+    override fun actionPerformed(e: AnActionEvent) {
+        terminalContent.reconnect()
+    }
+}
+
+/**
+ * Action to kill the tmux session.
+ */
+class KillSessionAction(
+    private val project: Project,
+    private val terminalContent: ClaudeCodeTerminalContent
+) : AnAction(
+    "Kill Session",
+    "Kill the Claude Code tmux session",
+    AllIcons.Actions.Suspend
+), DumbAware {
+    override fun actionPerformed(e: AnActionEvent) {
+        val sessionName = PluginSettings.getInstance().tmuxSessionName
+        
+        val result = Messages.showYesNoDialog(
+            project,
+            "Are you sure you want to kill the tmux session '$sessionName'?\nThis will terminate Claude Code.",
+            "Kill Session",
+            Messages.getWarningIcon()
+        )
+        
+        if (result == Messages.YES) {
+            terminalContent.killSession()
+        }
+    }
 }
 
 /**
@@ -48,8 +101,8 @@ class ClaudeCodeToolWindowFactory : ToolWindowFactory, DumbAware {
 class ClaudeCodeTerminalContent(private val project: Project) : com.intellij.openapi.Disposable {
     
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val terminalWidget: JBTerminalWidget
-    private var ttyConnector: TmuxTtyConnector? = null
+    private var terminalWidget: JBTerminalWidget
+    private var ttyConnector: TmuxPtyConnector? = null
     
     val component: JComponent
         get() = terminalWidget
@@ -68,8 +121,10 @@ class ClaudeCodeTerminalContent(private val project: Project) : com.intellij.ope
         val sessionName = PluginSettings.getInstance().tmuxSessionName
         
         try {
-            // Create a tty connector that attaches to the tmux session
-            ttyConnector = TmuxTtyConnector(sessionName, project)
+            // Create a PTY connector that attaches to the tmux session
+            ttyConnector = withContext(Dispatchers.IO) {
+                TmuxPtyConnector(sessionName, project)
+            }
             
             withContext(Dispatchers.Main) {
                 terminalWidget.start(ttyConnector)
@@ -81,22 +136,73 @@ class ClaudeCodeTerminalContent(private val project: Project) : com.intellij.ope
         }
     }
     
+    /**
+     * Reconnect to the tmux session.
+     */
+    fun reconnect() {
+        scope.launch {
+            // Close existing connection (detaches, doesn't kill)
+            ttyConnector?.detach()
+            ttyConnector = null
+            
+            // Small delay before reconnecting
+            delay(500)
+            
+            // Reconnect
+            connectToTmuxSession()
+        }
+    }
+    
+    /**
+     * Kill the tmux session.
+     */
+    fun killSession() {
+        scope.launch {
+            val sessionName = PluginSettings.getInstance().tmuxSessionName
+            
+            // First detach
+            ttyConnector?.detach()
+            ttyConnector = null
+            
+            // Then kill the session
+            withContext(Dispatchers.IO) {
+                try {
+                    val command = if (SystemInfo.isWindows) {
+                        arrayOf("wsl", "--", "tmux", "kill-session", "-t", sessionName)
+                    } else {
+                        arrayOf("tmux", "kill-session", "-t", sessionName)
+                    }
+                    
+                    ProcessBuilder(*command)
+                        .redirectErrorStream(true)
+                        .start()
+                        .waitFor()
+                    
+                    LOG.info("Killed tmux session: $sessionName")
+                } catch (e: Exception) {
+                    LOG.error("Failed to kill tmux session: $sessionName", e)
+                }
+            }
+        }
+    }
+    
     override fun dispose() {
         scope.cancel()
-        ttyConnector?.close()
+        // Only detach, don't kill the session
+        ttyConnector?.detach()
     }
 }
 
 /**
- * TtyConnector implementation that connects to a tmux session.
- * Uses `tmux attach-session` to connect to an existing session or creates one if needed.
+ * TtyConnector implementation using PTY to connect to a tmux session.
+ * Uses pty4j for proper pseudo-terminal support required by tmux.
  */
-class TmuxTtyConnector(
+class TmuxPtyConnector(
     private val sessionName: String,
     private val project: Project
 ) : TtyConnector {
     
-    private var process: Process? = null
+    private var ptyProcess: PtyProcess? = null
     private var reader: InputStreamReader? = null
     private var writer: OutputStreamWriter? = null
     
@@ -109,45 +215,63 @@ class TmuxTtyConnector(
     
     private fun startProcess() {
         try {
-            val command = buildCommand()
-            LOG.info("Starting tmux process with command: ${command.joinToString(" ")}")
+            val (command, workingDir) = buildCommand()
+            LOG.info("Starting PTY process with command: ${command.joinToString(" ")}")
             
-            val processBuilder = ProcessBuilder(command)
-                .redirectErrorStream(true)
+            val env = buildEnvironment()
             
-            // Set environment variables for proper terminal behavior
-            processBuilder.environment()["TERM"] = "xterm-256color"
+            ptyProcess = PtyProcessBuilder()
+                .setCommand(command)
+                .setDirectory(workingDir)
+                .setEnvironment(env)
+                .setConsole(false)
+                .setCygwin(false)
+                .start()
             
-            process = processBuilder.start()
-            reader = InputStreamReader(process!!.inputStream, StandardCharsets.UTF_8)
-            writer = OutputStreamWriter(process!!.outputStream, StandardCharsets.UTF_8)
+            reader = InputStreamReader(ptyProcess!!.inputStream, StandardCharsets.UTF_8)
+            writer = OutputStreamWriter(ptyProcess!!.outputStream, StandardCharsets.UTF_8)
             connected = true
             
-            LOG.info("Successfully started tmux process")
+            LOG.info("Successfully started PTY process for tmux")
         } catch (e: Exception) {
-            LOG.error("Failed to start tmux process", e)
+            LOG.error("Failed to start PTY process", e)
             connected = false
         }
     }
     
-    private fun buildCommand(): List<String> {
+    private fun buildEnvironment(): Map<String, String> {
+        val env = mutableMapOf<String, String>()
+        env.putAll(System.getenv())
+        env["TERM"] = "xterm-256color"
+        env["LC_ALL"] = "en_US.UTF-8"
+        env["LANG"] = "en_US.UTF-8"
+        return env
+    }
+    
+    private fun buildCommand(): Pair<Array<String>, String> {
         val projectPath = getProjectPathForTmux()
+        val workingDir = if (SystemInfo.isWindows) {
+            System.getenv("USERPROFILE") ?: "C:\\"
+        } else {
+            project.basePath ?: System.getProperty("user.home")
+        }
         
-        return if (SystemInfo.isWindows) {
+        // Use -A flag: attach if session exists, create if it doesn't
+        val command = if (SystemInfo.isWindows) {
             // On Windows, use WSL with bash login shell
-            listOf(
+            arrayOf(
                 "wsl", "--", "bash", "-lc",
-                "tmux attach-session -t $sessionName 2>/dev/null || " +
-                "(cd '$projectPath' && tmux new-session -s $sessionName claude)"
+                "cd '$projectPath' && tmux new-session -A -s $sessionName"
             )
         } else {
-            // On Unix, use native tmux
-            listOf(
-                "bash", "-c",
-                "tmux attach-session -t $sessionName 2>/dev/null || " +
-                "(cd '$projectPath' && tmux new-session -s $sessionName claude)"
+            // On Unix, use native bash
+            arrayOf(
+                "/bin/bash", "-lc",
+                "cd '$projectPath' && tmux new-session -A -s $sessionName"
             )
         }
+        
+        return command to workingDir
     }
     
     private fun getProjectPathForTmux(): String {
@@ -167,15 +291,23 @@ class TmuxTtyConnector(
         }
     }
     
-    override fun close() {
+    /**
+     * Detach from the tmux session without killing it.
+     */
+    fun detach() {
         connected = false
         try {
+            // Close streams and destroy process - tmux will auto-detach
             writer?.close()
             reader?.close()
-            process?.destroyForcibly()
+            ptyProcess?.destroy()
         } catch (e: Exception) {
-            LOG.debug("Error closing tmux connector", e)
+            LOG.debug("Error detaching from tmux", e)
         }
+    }
+    
+    override fun close() {
+        detach()
     }
     
     override fun getName(): String = "claude-code-tmux"
@@ -219,11 +351,11 @@ class TmuxTtyConnector(
         }
     }
     
-    override fun isConnected(): Boolean = connected && (process?.isAlive == true)
+    override fun isConnected(): Boolean = connected && (ptyProcess?.isAlive == true)
     
     override fun waitFor(): Int {
         return try {
-            process?.waitFor() ?: -1
+            ptyProcess?.waitFor() ?: -1
         } catch (e: InterruptedException) {
             -1
         }
@@ -238,25 +370,13 @@ class TmuxTtyConnector(
     }
     
     override fun resize(termSize: TermSize) {
-        // Resize the tmux pane when terminal is resized
         if (!connected) return
         
         try {
-            val resizeCommand = if (SystemInfo.isWindows) {
-                listOf("wsl", "--", "tmux", "resize-pane", "-t", sessionName, 
-                       "-x", termSize.columns.toString(), "-y", termSize.rows.toString())
-            } else {
-                listOf("tmux", "resize-pane", "-t", sessionName,
-                       "-x", termSize.columns.toString(), "-y", termSize.rows.toString())
-            }
-            
-            ProcessBuilder(resizeCommand)
-                .redirectErrorStream(true)
-                .start()
-                .waitFor()
+            // Resize the PTY directly
+            ptyProcess?.winSize = com.pty4j.WinSize(termSize.columns, termSize.rows)
         } catch (e: Exception) {
-            LOG.debug("Failed to resize tmux pane", e)
+            LOG.debug("Failed to resize PTY", e)
         }
     }
 }
-
