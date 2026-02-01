@@ -5,6 +5,7 @@
     <vendor>recognized</vendor>
 
     <depends>com.intellij.modules.platform</depends>
+    <depends>org.jetbrains.plugins.terminal</depends>
 
     <resource-bundle>messages.MyBundle</resource-bundle>
 
@@ -30,6 +31,14 @@
         <notificationGroup 
             id="Claude Code Notifications"
             displayType="BALLOON"/>
+        
+        <!-- Tool window for Claude Code terminal -->
+        <toolWindow
+            id="Claude Code"
+            anchor="bottom"
+            factoryClass="com.github.recognized.intellijaiinlinemodify.toolWindow.ClaudeCodeToolWindowFactory"
+            icon="AllIcons.Actions.Execute"
+            secondary="false"/>
     </extensions>
 
     <actions>
